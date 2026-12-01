@@ -97,13 +97,20 @@ input.sym{background:var(--chip);color:var(--ink);border:1px solid var(--grid);b
 footer{margin-top:26px;color:var(--muted);font-size:12px;line-height:1.7}
 /* ---------- 個股籌碼駕駛艙 ---------- */
 .ckbar{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:7px 0}
-.ckbar .lb{font-size:11.5px;color:var(--muted);margin:0 2px 0 0}
+.ckbar .lb{font-size:11.5px;color:var(--muted);margin:0 2px 0 0;white-space:nowrap;flex:0 0 auto}
+.ckhead{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.ckhead .nm{font-size:15px;color:var(--ink)}
+.ckhead .px{font-size:22px;font-weight:750;font-variant-numeric:tabular-nums;letter-spacing:.2px}
+.ckhead .chg{font-size:13.5px;font-weight:600;font-variant-numeric:tabular-nums}
+.ckkpi{margin-top:2px}
 .ckbar .ck{border:1px solid var(--grid);background:var(--chip);color:var(--ink2);border-radius:7px;
   padding:3px 10px;font-size:12px;cursor:pointer;display:inline-block;font-variant-numeric:tabular-nums}
 .ckbar .ck:hover{border-color:var(--axis)}
 .ckbar .ck.on{background:var(--blue);color:#fff;border-color:var(--blue);font-weight:600}
 .ckbar .ck.off{opacity:.55}
 .ckbar .sep{width:1px;height:16px;background:var(--grid);margin:0 3px}
+#ckSymBar #ckQuick,#ckSymBar #ckAddWrap{display:flex;gap:6px;flex:0 0 auto;align-items:center}
+#ckSymBar .small{white-space:nowrap;flex:0 0 auto}
 #cockpit{height:940px;touch-action:pan-y}
 #chipflow{height:420px}
 #chipcost{height:400px}
@@ -123,6 +130,14 @@ footer{margin-top:26px;color:var(--muted);font-size:12px;line-height:1.7}
 @keyframes cksp{to{transform:rotate(360deg)}}
 @media (max-width:900px){.g2,.g3{grid-template-columns:1fr}.wgrid{grid-template-columns:1fr}}
 @media (max-width:680px){#cockpit{height:700px}.ckbar .ck{padding:3px 8px;font-size:11.5px}
+  .ckhead .px{font-size:26px}
+  /* 長說明手機預設收合,點擊展開(看盤 app 慣例:文字讓位給圖) */
+  .note{position:relative;max-height:5.6em;overflow:hidden;cursor:pointer}
+  .note:not(.open)::after{content:'⋯ 點擊展開說明';position:absolute;left:0;right:0;bottom:0;
+    padding:14px 0 2px;text-align:center;color:var(--blue);font-size:11px;
+    background:linear-gradient(180deg,transparent,var(--surface) 62%)}
+  .note.open{max-height:none}
+  .note.open::after{content:'收合 ▲';position:static;display:block;background:none;padding:6px 0 0}
   /* 15 檔 chip 在直立機會吃掉 5 行版面 → 改單行橫向滑動 */
   #ckSymBar{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none}
   #ckSymBar::-webkit-scrollbar{display:none}
@@ -2314,6 +2329,7 @@ function ckWinLab(){
 
 function ckRender(J){
   const el=ckEl(), MB=MBq();
+  const labF=MB?10.5:9.5, edgeF=MB?9.5:8.5;   // 軌道標題/右緣價位標籤字級(手機放大)——必須在所有使用點之前宣告
   if(CKS.win==='max') return ckRenderMax(J,el,MB);
   const R=ckRows(J);
   if(!R.length){ ckMsg('歷史不足(駕駛艙需 ≥240 根日K)'); return; }
@@ -2574,9 +2590,9 @@ function ckRender(J){
     L.forEach(p=>{ let y=p[1]; if(y-pv<rng*0.052) y=pv+rng*0.052; pv=y;
       ann.push({xref:'paper',x:XR,xanchor:'right',yref:'y',y,yanchor:'middle',showarrow:false,
         text:p[0]+' '+(p[1]>=1000?p[1].toFixed(0):p[1].toFixed(2)),
-        font:{size:8.5,color:p[2]},bgcolor:CPAL.bgc}); });
+        font:{size:edgeF,color:p[2]},bgcolor:CPAL.bgc}); });
   }
-  const axc={gridcolor:CPAL.grid,zeroline:false,tickfont:{size:9,color:CPAL.mut},
+  const axc={gridcolor:CPAL.grid,zeroline:false,tickfont:{size:MB?10:9,color:CPAL.mut},
              linecolor:CPAL.grid,fixedrange:true};
   const VR=ckViewRanges(R,sl,MB,true);
   // 軌道 domain:開池軌時 5 軌,關掉時 4 軌重新分配(不留空白軌,看起來才不像壞掉)
@@ -2613,16 +2629,16 @@ function ckRender(J){
        text:'① 還原K'+(CKS.ma?' + 季/半年/年線 + 動能60D':'')+(CKS.td?' + TD9':'')
             +(idxRel!=null?('   加權指數:本股'+(idxRel>=0?'強於':'弱於')+'指數 '+Math.abs(idxRel).toFixed(1)+'%'
               +(idxFit?'(線=形狀對照縮放)':'')):''),
-       font:{size:9.5,color:CPAL.mut}},
+       font:{size:labF,color:CPAL.mut}},
       {xref:'paper',yref:'paper',x:0,y:D.v[1]+0.003,xanchor:'left',yanchor:'bottom',showarrow:false,
        text:'② 量(暗=總量,亮='+(CKS.vol==='net'?'扣當沖換手':'成交量')+',琥珀=爆量≥1.75×)',
-       font:{size:9.5,color:CPAL.mut}},
+       font:{size:labF,color:CPAL.mut}},
       {xref:'paper',yref:'paper',x:0,y:D.i[1]+0.003,xanchor:'left',yanchor:'bottom',showarrow:false,
-       text:'③ 轉速 RVPOS(紫,20日波動的504日百分位)+ RSI14(灰)',font:{size:9.5,color:CPAL.mut}},
+       text:'③ 轉速 RVPOS(紫,20日波動的504日百分位)+ RSI14(灰)',font:{size:labF,color:CPAL.mut}},
       {xref:'paper',yref:'paper',x:0,y:D.s[1]+0.003,xanchor:'left',yanchor:'bottom',showarrow:false,
-       text:'④ 檔位 score(3均線 + 3段相對加權指數超額動能)',font:{size:9.5,color:CPAL.mut}}]
+       text:'④ 檔位 score(3均線 + 3段相對加權指數超額動能)',font:{size:labF,color:CPAL.mut}}]
       .concat(CKS.pool?[{xref:'paper',yref:'paper',x:0,y:D.f[1]+0.003,xanchor:'left',yanchor:'bottom',
-       showarrow:false,text:poolTxt,font:{size:9.5,color:CPAL.mut}}]:[]))
+       showarrow:false,text:poolTxt,font:{size:labF,color:CPAL.mut}}]:[]))
   };
   if(CKS.pool){
     lay.yaxis10={...axc,domain:D.f,side:'right',tickformat:'~s',range:VR['yaxis10.range']};
@@ -2913,12 +2929,21 @@ function ckSubtitle(J,r,win){
   const gap = ((r.c/r.m240-1)*100);
   document.getElementById('ckBadge').textContent = J.last;
   document.getElementById('ckBadge').className = 'badge ok';
+  // 富途式價格頭:大字未還原收盤 + 漲跌額/幅上色(手機第一眼要能讀到的三件事)
+  const prev = (J._rows && r.i>0) ? J._rows[r.i-1].raw : null;
+  const chg = (prev&&r.raw!=null) ? r.raw-prev : null;
+  const pct = (chg!=null&&prev) ? chg/prev*100 : null;
+  const cc  = chg==null ? 'var(--ink)' : (chg>0?'var(--up)':(chg<0?'var(--down)':'var(--ink)'));
+  const sgn2 = v=>v>0?'+':'';
   document.getElementById('ckSub').innerHTML =
-    `<b>${J.sid} ${J.name}</b> · 收盤 <b>${r.raw.toFixed(2)}</b>(未還原,對得上看盤軟體)/ 還原 ${r.c.toFixed(2)}`
-    + ` · 檔位 <b>${r.sc}</b>${r.exOk?'':'<span class="badge warn">超額動能缺指數對照</span>'}`
+    `<div class="ckhead"><b class="nm">${J.sid} ${J.name}</b>`
+    + `<span class="px" style="color:${cc}">${r.raw.toFixed(2)}</span>`
+    + (chg==null?'':`<span class="chg" style="color:${cc}">${sgn2(chg)}${chg.toFixed(2)} (${sgn2(pct)}${pct.toFixed(2)}%)</span>`)
+    + `</div>`
+    + `<div class="ckkpi">還原 ${r.c.toFixed(2)} · 檔位 <b>${r.sc}</b>${r.exOk?'':'<span class="badge warn">超額動能缺指數對照</span>'}`
     + ` · RVPOS ${r.rv==null?'—':r.rv} · RSI ${r.rsi==null?'—':r.rsi.toFixed(0)}`
     + ` · 當沖比 ${dp} · 距年線 ${gap>=0?'+':''}${gap.toFixed(1)}%`
-    + ` · 視窗 ${win} 日 / 資料 ${J.n} 根(${J.first} 起,月K 回溯 ${J.hist_first})`;
+    + ` · 視窗 ${win} 日 / 資料 ${J.n} 根(${J.first} 起,月K 回溯 ${J.hist_first});收盤為未還原原值,對得上看盤軟體</div>`;
   document.getElementById('cknote').innerHTML = CK_NOTE;
 }
 
@@ -2939,6 +2964,10 @@ const CK_NOTE = '<b>⓪駕駛艙</b>。開啟「🖱 滾輪縮放/拖曳」後�
 const CK_NOTE_MAX = '全史月K以<b>還原價</b>聚合(除權息/減資/分割已還原),對數軸;'
  +'月報酬不會因為配息而系統性偏低。轉速/檔位/量副軌在全史模式無對應資料已隱藏,切回 30–250 日視窗即恢復。';
 
+document.addEventListener('click',e=>{
+  const n=e.target.closest('.note');
+  if(n && MBq() && !e.target.closest('a,code')) n.classList.toggle('open');
+});
 let _ckRz;
 window.addEventListener('resize',()=>{ clearTimeout(_ckRz);
   _ckRz=setTimeout(()=>{ if(activeTab==='watch'){ const el=ckEl(); if(el) el.dataset.sig=''; ckShow(); } },350); });

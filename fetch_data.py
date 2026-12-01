@@ -207,47 +207,58 @@ def fetch_totals(conn, start):
     upsert(conn, "margin_total", data, ["date", "item", "today_bal", "yes_bal"])
     log(f"市場總計(法人金額/融資券)更新自 {start}")
 
-def fetch_watch_stock(conn, sid, start):
-    rows = fm("TaiwanStockPrice", data_id=sid, start_date=start)
-    upsert(conn, "watch_price",
-           [(r["date"], sid, r.get("open"), r.get("max"), r.get("min"), r.get("close"), r.get("spread"),
-             r.get("Trading_Volume"), r.get("Trading_money")) for r in rows],
-           ["date", "stock_id", "open", "high", "low", "close", "spread", "volume", "amount"])
+def fetch_watch_stock(conn, sid, start, ref=None):
+    """ref(新鮮度參考日,見 data_ref_date):該表已達 ref → 跳過該 dataset 的 API 呼叫。
+    do_backfill 不傳 ref → 行為不變(整段抓)。"""
+    def go(table):
+        return not _fresh(conn, table, sid, ref)
 
-    rows = fm("TaiwanStockInstitutionalInvestorsBuySell", data_id=sid, start_date=start)
-    per = {}
-    for r in rows:
-        d = per.setdefault(r["date"], {"f": 0.0, "t": 0.0, "d": 0.0})
-        net = (r.get("buy") or 0) - (r.get("sell") or 0)
-        n = r.get("name")
-        if n in ("Foreign_Investor", "Foreign_Dealer_Self"):
-            d["f"] += net
-        elif n == "Investment_Trust":
-            d["t"] += net
-        elif n in ("Dealer_self", "Dealer_Hedging"):
-            d["d"] += net
-    upsert(conn, "watch_inst", [(k, sid, v["f"], v["t"], v["d"]) for k, v in per.items()],
-           ["date", "stock_id", "foreign_net", "trust_net", "dealer_net"])
+    if go("watch_price"):
+        rows = fm("TaiwanStockPrice", data_id=sid, start_date=start)
+        upsert(conn, "watch_price",
+               [(r["date"], sid, r.get("open"), r.get("max"), r.get("min"), r.get("close"), r.get("spread"),
+                 r.get("Trading_Volume"), r.get("Trading_money")) for r in rows],
+               ["date", "stock_id", "open", "high", "low", "close", "spread", "volume", "amount"])
 
-    rows = fm("TaiwanStockMarginPurchaseShortSale", data_id=sid, start_date=start)
-    upsert(conn, "watch_margin",
-           [(r["date"], sid, r.get("MarginPurchaseTodayBalance"), r.get("ShortSaleTodayBalance"), r.get("OffsetLoanAndShort")) for r in rows],
-           ["date", "stock_id", "margin_bal", "short_bal", "offset_ls"])
+    if go("watch_inst"):
+        rows = fm("TaiwanStockInstitutionalInvestorsBuySell", data_id=sid, start_date=start)
+        per = {}
+        for r in rows:
+            d = per.setdefault(r["date"], {"f": 0.0, "t": 0.0, "d": 0.0})
+            net = (r.get("buy") or 0) - (r.get("sell") or 0)
+            n = r.get("name")
+            if n in ("Foreign_Investor", "Foreign_Dealer_Self"):
+                d["f"] += net
+            elif n == "Investment_Trust":
+                d["t"] += net
+            elif n in ("Dealer_self", "Dealer_Hedging"):
+                d["d"] += net
+        upsert(conn, "watch_inst", [(k, sid, v["f"], v["t"], v["d"]) for k, v in per.items()],
+               ["date", "stock_id", "foreign_net", "trust_net", "dealer_net"])
 
-    rows = fm("TaiwanStockShareholding", data_id=sid, start_date=start)
-    upsert(conn, "watch_foreign",
-           [(r["date"], sid, r.get("ForeignInvestmentSharesRatio"), r.get("ForeignInvestmentShares")) for r in rows],
-           ["date", "stock_id", "ratio", "shares"])
+    if go("watch_margin"):
+        rows = fm("TaiwanStockMarginPurchaseShortSale", data_id=sid, start_date=start)
+        upsert(conn, "watch_margin",
+               [(r["date"], sid, r.get("MarginPurchaseTodayBalance"), r.get("ShortSaleTodayBalance"), r.get("OffsetLoanAndShort")) for r in rows],
+               ["date", "stock_id", "margin_bal", "short_bal", "offset_ls"])
 
-    rows = fm("TaiwanDailyShortSaleBalances", data_id=sid, start_date=start)
-    upsert(conn, "watch_sbl",
-           [(r["date"], sid, r.get("SBLShortSalesCurrentDayBalance"), r.get("MarginShortSalesCurrentDayBalance")) for r in rows],
-           ["date", "stock_id", "sbl_bal", "margin_short_bal"])
+    if go("watch_foreign"):
+        rows = fm("TaiwanStockShareholding", data_id=sid, start_date=start)
+        upsert(conn, "watch_foreign",
+               [(r["date"], sid, r.get("ForeignInvestmentSharesRatio"), r.get("ForeignInvestmentShares")) for r in rows],
+               ["date", "stock_id", "ratio", "shares"])
 
-    rows = fm("TaiwanStockDayTrading", data_id=sid, start_date=start)
-    upsert(conn, "watch_daytrade",
-           [(r["date"], sid, r.get("Volume"), r.get("BuyAmount"), r.get("SellAmount")) for r in rows],
-           ["date", "stock_id", "dt_volume", "dt_buy", "dt_sell"])
+    if go("watch_sbl"):
+        rows = fm("TaiwanDailyShortSaleBalances", data_id=sid, start_date=start)
+        upsert(conn, "watch_sbl",
+               [(r["date"], sid, r.get("SBLShortSalesCurrentDayBalance"), r.get("MarginShortSalesCurrentDayBalance")) for r in rows],
+               ["date", "stock_id", "sbl_bal", "margin_short_bal"])
+
+    if go("watch_daytrade"):
+        rows = fm("TaiwanStockDayTrading", data_id=sid, start_date=start)
+        upsert(conn, "watch_daytrade",
+               [(r["date"], sid, r.get("Volume"), r.get("BuyAmount"), r.get("SellAmount")) for r in rows],
+               ["date", "stock_id", "dt_volume", "dt_buy", "dt_sell"])
 
 # ================================================================ 籌碼駕駛艙長史(chip_*)
 # 與 watch_* 完全分離:watch_* 供既有自選股總表(D120 視窗),chip_* 供駕駛艙(2019 起長史)。
@@ -276,6 +287,23 @@ def _chip_resume(conn, table, sid, back_days=7, full=False):
     d = dt.date.fromisoformat(r[0]) - dt.timedelta(days=back_days)
     return max(CHIP_START, d.isoformat())
 
+def data_ref_date(conn):
+    """新鮮度參考日 = index_daily 裡 TAIEX 的最新日期(do_update 開頭一定先更新指數)。
+    以它當「最新交易日」的判準:任何 per-stock 資料表的 MAX(date) 已達參考日,
+    代表這輪不可能再抓到更新的東西,直接跳過該 dataset 的 API 呼叫。"""
+    r = conn.execute("SELECT MAX(date) FROM index_daily WHERE index_id='TAIEX'").fetchone()
+    return r[0] if r else None
+
+def _fresh(conn, table, sid, ref):
+    """該表該檔最後日期 ≥ 參考日 → 已到位,這輪免抓。
+    盤後分批公布(13:30 價 → ~16:00 法人 → ~21:00 融資券 → ~22:00 外資持股)天然相容:
+    尚未公布的 dataset,其 MAX(date) 仍是前一交易日 < ref → 照抓;已到位的才跳過。
+    週末/收假後 ref 停在上一交易日、各表也在同一天 → 全部跳過,額度近乎零消耗。"""
+    if not ref:
+        return False
+    r = conn.execute(f"SELECT MAX(date) FROM {table} WHERE stock_id=?", (sid,)).fetchone()
+    return bool(r and r[0] and r[0] >= ref)
+
 def _split_rows():
     if "rows" not in _SPLIT_CACHE:
         try:
@@ -285,18 +313,28 @@ def _split_rows():
             _SPLIT_CACHE["rows"] = []
     return _SPLIT_CACHE["rows"]
 
-def fetch_chip_history(conn, sid, full=False):
+def fetch_chip_history(conn, sid, full=False, ref=None):
     """單檔長史抓取(增量)。每個 dataset 獨立 try,單一失敗不影響其他;
-    因為逐表 upsert + 逐表 resume,中斷後重跑會從各表最後日期續抓,不會整段重來。"""
+    因為逐表 upsert + 逐表 resume,中斷後重跑會從各表最後日期續抓,不會整段重來。
+    ref(新鮮度參考日):該表已達 ref → 跳過 API 呼叫(記「✓」)。
+    2026-08-07 run #92 標紅的根因:watch 90 + chip ~210 + 開頭 ~16 ≈ 316 次/輪 ×
+    每小時 2 輪 = 632 > FinMind register 600 次/hr → 22:00 輪開頭 402 致死。
+    凍結已到位的 dataset 後,尖峰時段呼叫數約砍半、資料齊備後趨近於零。"""
     done, fail = [], []
 
     def _step(name, table, fn):
+        """回傳 True=實際抓取, None=已新鮮跳過, False=失敗"""
+        if not full and _fresh(conn, table, sid, ref):
+            done.append(f"{name}:✓")
+            return None
         try:
             st = _chip_resume(conn, table, sid, full=full)
             n = fn(st)
             done.append(f"{name}:{n}")
+            return True
         except Exception as e:
             fail.append(f"{name}({repr(e)[:60]})")
+            return False
 
     def _price(st):
         rows = fm("TaiwanStockPrice", data_id=sid, start_date=st)
@@ -348,17 +386,20 @@ def fetch_chip_history(conn, sid, full=False):
                       [(r["date"], sid, r.get("Volume"), r.get("BuyAmount"), r.get("SellAmount")) for r in rows],
                       ["date", "stock_id", "dt_volume", "dt_buy", "dt_sell"])
 
-    _step("price", "chip_price", _price)
+    p = _step("price", "chip_price", _price)
     if sid != CHIP_INDEX:
         _step("inst", "chip_inst", _inst)
         _step("margin", "chip_margin", _margin)
         _step("foreign", "chip_foreign", _foreign)
         _step("sbl", "chip_sbl", _sbl)
         _step("daytrade", "chip_daytrade", _daytrade)
-        try:
-            done.append(f"event:{fetch_chip_events(conn, sid)}")
-        except Exception as e:
-            fail.append(f"event({repr(e)[:60]})")
+        # 事件(除權息/減資/分割)只在價格「實際有抓」時查:事件只透過還原因子影響價格序列,
+        # 價格已新鮮 → 事件也等下次實抓再查,省每檔每輪 2 次呼叫。
+        if p:
+            try:
+                done.append(f"event:{fetch_chip_events(conn, sid)}")
+            except Exception as e:
+                fail.append(f"event({repr(e)[:60]})")
     log(f"  chip {sid}: {' '.join(done)}" + (f"  ⚠失敗 {' '.join(fail)}" if fail else ""))
     return not fail
 
@@ -469,10 +510,13 @@ def chip_history_all(conn, sids=None, budget=None):
       舊版用全域 meta 旗標,和 budget 輪替併用時「全部完成」永遠湊不齊 →
       每一輪都對 40 檔整段重抓、永不收斂;per-stock 追蹤讓重抓隨輪替自然攤平、抓完即止。
 
-    budget:每輪最多更新幾檔。FinMind register 600 次/hr,每檔 7 個 dataset;
-      預設 30(自選 15 必更 + 15 輪替)→ 210 次/輪 × 每小時 2 輪 = 420 次,留足餘裕。
-      全池 103 檔約 6 輪(3 小時)輪完一次;自選股永遠是最新。"""
+    budget:每輪最多更新幾檔(上限是「檔數」,實際呼叫數再經新鮮度跳過打折)。
+      FinMind register 600 次/hr 由 watch_*(90)+chip_*+開頭(~16)共同分攤,
+      預算 25 檔的最壞輪(全部過期,如週一開盤第一輪)≈ 16+90+25×7 = 281 次/輪;
+      次輪起已到位 dataset 凍結,實測遠低於此。資料全齊時整輪趨近 0 次。
+      新鮮的檔一樣記 chip_upd(視為完成)→ 輪替免費前進,收斂不受預算影響。"""
     _chip_upd_table(conn)
+    ref = data_ref_date(conn)
     if sids is None:
         pool = chip_pool()
         if budget:
@@ -489,7 +533,7 @@ def chip_history_all(conn, sids=None, budget=None):
         try:
             # 有資料但記錄起點與 config 不符(含從未記錄)→ 該檔整段重抓;全新檔由 resume 自然全抓
             full = (sid != CHIP_INDEX) and (starts.get(sid) != CHIP_START)
-            if fetch_chip_history(conn, sid, full=full):
+            if fetch_chip_history(conn, sid, full=full, ref=ref):
                 ok += 1
                 if sid != CHIP_INDEX:
                     conn.execute("INSERT OR REPLACE INTO chip_upd VALUES(?,?,?)",
@@ -1081,20 +1125,30 @@ def do_update():
         lookback = max(snap_last, flow_start)      # 有缺口 → 延伸回看以填補
     elif not snap_last:
         lookback = flow_start                       # 空庫 → 等同回補
-    fetch_indexes(conn, lookback)
-    fetch_totals(conn, lookback)
+    # 指數/總計失敗(通常是 402 額度用罄)不再讓整輪標紅:參考日停在上一筆 →
+    # 新鮮度跳過會凍結所有已到位 dataset → 本輪近乎零呼叫、無資料變更即無部署,下輪額度恢復自然補上。
+    # (run #92 就是 22:00 輪開頭這兩行未包 try、402 重試 3 次仍失敗 → exit 1 標紅)
+    try:
+        fetch_indexes(conn, lookback)
+        fetch_totals(conn, lookback)
+    except Exception as e:
+        log(f"指數/市場總計更新失敗(額度或網路,本輪以既有資料續跑): {repr(e)[:90]}")
     days = trading_days(conn)
     is_trading = today in days
     # 每週一或 stock_info 空 → 更新股票清單
     if dt.datetime.now(TPE).weekday() == 0 or not conn.execute("SELECT 1 FROM stock_info LIMIT 1").fetchone():
         fetch_stock_info(conn)
     if is_trading:
+        ref = data_ref_date(conn)      # 新鮮度參考日:已到位的 dataset 這輪免抓
         for sid in CONFIG["watchlist"]:
-            fetch_watch_stock(conn, sid, lookback)
+            try:
+                fetch_watch_stock(conn, sid, lookback, ref=ref)
+            except Exception as e:
+                log(f"自選 {sid} 更新失敗(續下一檔): {repr(e)[:80]}")
         log("自選股增量完成")
         try:
-            # 籌碼長史增量:每輪最多 30 檔(自選 15 必更 + 15 輪替),420 次/hr,避開 600 次/hr 限額
-            chip_history_all(conn, budget=int(CONFIG.get("chip_update_budget", 30)))
+            # 籌碼長史增量:預算=每輪檔數上限,實際呼叫再經新鮮度跳過打折(見 chip_history_all 註解)
+            chip_history_all(conn, budget=int(CONFIG.get("chip_update_budget", 25)))
         except Exception as e:
             log(f"籌碼長史更新異常(不影響其他): {e}")
         try:
@@ -1175,6 +1229,10 @@ if __name__ == "__main__":
     a = ap.parse_args()
     if a.chips:
         c = db()
+        try:   # 先更新指數 → 新鮮度參考日誠實;失敗就用既有參考日(保守,只會少跳過)
+            fetch_indexes(c, (dt.datetime.now(TPE).date() - dt.timedelta(days=10)).isoformat())
+        except Exception as e:
+            log(f"指數更新失敗,以既有參考日續跑: {repr(e)[:80]}")
         chip_history_all(c, [a.sid] if a.sid else None)
     elif a.backfill:
         do_backfill()
