@@ -557,7 +557,7 @@ const FRESH_EXPECT_MIN = 15*60 + 30;      // 交易日幾點之後,頁面「應�
   if(miss >= 1){
     $('#statusBadge').className = 'badge warn';
     $('#statusBadge').textContent = '盤後資料 · ' + ld + '  ⚠ 可能延遲';
-    $('#metaline').innerHTML += ` · <b style="color:var(--amber)">⚠ 資料日期落後約 ${miss} 個交易日,可能是自動更新未執行(若逢國定假日/颱風假可忽略)</b>`;
+    $('#metaline').innerHTML += ` · <b style="color:var(--amber)">⚠ 資料日期落後約 ${miss} 個交易日:來源尚未公布或暫時連不上(證交所白天偶爾會擋),或自動更新未執行;逢國定假日/颱風假可忽略</b>`;
   }
 })();
 
