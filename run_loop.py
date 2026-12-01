@@ -13,6 +13,7 @@
   - 到了 --end(預設 22:15)還沒齊 → 繼續等,最晚到 --hard-end(預設 23:45)
   - 確認今天休市(15:30 之後最新交易日仍不是今天)
   - 這個工作快到 GitHub 單一工作 6 小時上限 → 印出 NEXT continue,由 workflow 重新派工接續
+  - 這一輪證交所官網擋了這台機器的連線 → 下一個時段印出 NEXT continue,換一台機器(新 IP)接手
 
 用法
   python3 run_loop.py                 # 接力迴圈(GitHub Actions 用)
@@ -116,6 +117,13 @@ def main():
         wait = (nxt - m) * 60 - t.second
         if (time.time() - t0 + wait) / 3600 + 0.15 > a.max_hours:
             emit_next("continue", "接近單一工作時數上限,交給下一棒")
+            return
+        if fin.get("twse_blocked"):
+            # 證交所官網偶爾會直接切斷雲端機房的連線(以 IP 為單位)。同一個工作從頭到尾是同一個 IP,
+            # 留在這裡重試多半還是被擋 → 等到下一個時段,交給新的工作(新機器、新 IP)去跑。
+            say(f"證交所擋了這台機器的連線 → {nxt // 60:02d}:{nxt % 60:02d} 換一台機器再試")
+            time.sleep(max(5, wait))
+            emit_next("continue", "證交所連線被擋,換一台機器(新 IP)接手")
             return
         if nxt >= 24 * 60:
             emit_next("done", "今日時段結束")

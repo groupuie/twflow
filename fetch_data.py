@@ -57,6 +57,8 @@ def _throttle(domain, gap):
             time.sleep(wait)
         _domain_last[domain] = time.time()
 
+_NET = {"twse_fail": 0}      # 本次執行中 www.twse.com.tw 連線失敗的次數(雲端機房的 IP 偶爾會被證交所直接斷線)
+
 class RateLimited(RuntimeError):
     """FinMind 額度用盡(402/429)或本地記帳已達保留上限 → 本次執行不再呼叫 FinMind。"""
 
@@ -942,7 +944,8 @@ def snapshot_days(conn, dates):
             try:
                 results.setdefault(d, {})["twse"] = fetch_twse_day(d)
             except Exception as e:
-                log(f"  TWSE {d} 失敗: {e}")
+                _NET["twse_fail"] += 1
+                log(f"  TWSE {d} 失敗: …{str(e)[-150:]}")
                 results.setdefault(d, {})["twse"] = (None, None, None)
     def work_tpex():
         for d in dates:
@@ -958,6 +961,12 @@ def snapshot_days(conn, dates):
         r = results.get(d, {})
         twse_out, mt_rows, it_rows = r.get("twse", (None, None, None))
         tpex_out, _ = r.get("tpex", (None, None))
+        if bool(twse_out) != bool(tpex_out) and \
+                not conn.execute("SELECT 1 FROM mkt_daily WHERE date=? LIMIT 1", (d,)).fetchone():
+            # 新的一天只拿到一半(另一邊還沒公布,或證交所擋了這台機器)→ 整天先不建,下一輪再試。
+            # 舊版會先存半套(只有上櫃),網頁就切到「今天」卻少了所有上市股票。
+            log(f"  快照 {d}: 只取得{'上市' if twse_out else '上櫃'}那一半 → 這一天先不建(不讓半套資料上頁面),下一輪再試")
+            continue
         n = store_snapshot(conn, d, twse_out, tpex_out, mt_rows, it_rows)
         total += n
         log(f"  快照 {d}: {n} 檔")
@@ -1323,6 +1332,7 @@ def fetch_index_official(conn):
             early.append(r[0])
             log(f"加權指數 {r[0]} 由證交所收盤行情先行補上(收 {r[1]});成交量值稍後補齊")
     except Exception as e:
+        _NET["twse_fail"] += 1
         log(f"證交所收盤指數(MI_INDEX)取得失敗(改試開放資料): …{str(e)[-140:]}")
     try:
         j = http_json("https://openapi.twse.com.tw/v1/exchangeReport/FMTQIK", tries=2, timeout=40, gap=1.0)
@@ -1583,6 +1593,7 @@ def do_update():
                   "calls": chips.get("calls")}
     s["snapshot"] = {"n": n, "margin": mb, "inst": ti}
     s["fm_used_60m"] = fm_used()
+    s["twse_blocked"] = _NET["twse_fail"] > 0     # run_loop 據此換一台機器(新 IP)再試
     s["complete"] = bool(snap_ok and tot_ok and chips_ok)
     print("SUMMARY " + json.dumps(s, ensure_ascii=False), flush=True)
     log("=== 增量更新完成 ===" + ("(最新交易日資料已全部到齊)" if s["complete"] else ""))

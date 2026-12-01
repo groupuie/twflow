@@ -23,13 +23,21 @@ def rint(v): return None if v is None else int(round(v))
 
 # ---------------------------------------------------------------- 基礎
 dates_all = [r[0] for r in q("SELECT date FROM index_daily WHERE index_id='TAIEX' AND close IS NOT NULL ORDER BY date")]
+# 最新交易日的全市場快照若明顯不完整(例:證交所暫時擋掉 CI 的連線,只抓到上櫃那一半),先不要把整個頁面切到這一天
+# —— 寧可多留在前一個完整的交易日一輪,也不要讓半套資料看起來像今天的全貌。快照補齊後下一輪自然切過去。
+if len(dates_all) > 1:
+    _n_last = q("SELECT COUNT(*) FROM mkt_daily WHERE date=? AND close IS NOT NULL", dates_all[-1])[0][0]
+    _n_prev = q("SELECT COUNT(*) FROM mkt_daily WHERE date=? AND close IS NOT NULL", dates_all[-2])[0][0]
+    if _n_prev > 500 and _n_last < _n_prev * 0.8:
+        print(f"NOTE 最新交易日 {dates_all[-1]} 的全市場快照不完整({_n_last}/{_n_prev} 檔),頁面暫留在 {dates_all[-2]}")
+        dates_all = dates_all[:-1]
 if not dates_all:
     raise SystemExit("資料庫沒有指數資料,請先執行 fetch_data.py --backfill")
 LAST = dates_all[-1]
 D60, D120 = dates_all[-60:], dates_all[-120:]
 # 資金流/池/輪動的完整歷史窗:從 config.flow_history_start 起、且實際有全市場快照的交易日
 FLOW_START = CONFIG.get("flow_history_start") or D60[0]
-_snap_days = [r[0] for r in q("SELECT DISTINCT date FROM mkt_daily WHERE date>=? ORDER BY date", FLOW_START)]
+_snap_days = [r[0] for r in q("SELECT DISTINCT date FROM mkt_daily WHERE date>=? AND date<=? ORDER BY date", FLOW_START, LAST)]
 DFLOW = _snap_days if len(_snap_days) >= 2 else D60
 L5, L20 = dates_all[-5:], dates_all[-20:]
 prev5_anchor = dates_all[-6] if len(dates_all) >= 6 else dates_all[0]
