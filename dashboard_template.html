@@ -3115,12 +3115,17 @@ function stopFmLive(){ if(FM_STATE.timer){ clearInterval(FM_STATE.timer); FM_STA
 })();
 
 /* ---------- 盤中即時模式②:本機採集器推送 intraday.json ---------- */
+let _intraMiss = 0, _intraTimer = null;
 async function loadIntraday(){
   if(location.protocol==='file:') return;
   if(FM_STATE.timer && Object.keys(FM_STATE.agg).length) return;   // 直連模式優先
   try{
     const r = await fetch('intraday.json', {cache:'no-store'});
+    if(r.status===404 && ++_intraMiss>=2 && _intraTimer){   // 本機採集器沒在用(檔案不存在)→ 不再每分鐘白問一次
+      clearInterval(_intraTimer); _intraTimer = null;
+    }
     if(!r.ok) return;
+    _intraMiss = 0;
     const J = await r.json();
     if(!J.stocks) return;
     $('#intradayCard').style.display='block';
@@ -3136,7 +3141,7 @@ async function loadIntraday(){
       + `</tbody></table>`;
   }catch(e){}
 }
-loadIntraday(); setInterval(loadIntraday, 60000);
+loadIntraday(); _intraTimer = setInterval(loadIntraday, 60000);
 
 /* ---------- 盤中大盤與推估池流:GitHub Actions 採集器(intraday 分支,免金鑰全自動)---------- */
 const MLIVE_URL = (F.github&&F.github.user)

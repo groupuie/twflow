@@ -1276,12 +1276,57 @@ def fetch_cbc_pools(conn):
         log(f"央行 EG47M01 失敗(沿用舊值): {repr(e)[:90]}")
 
 # ---------------------------------------------------------------- 官方指數備援
+def _taiex_from_mi_index():
+    """證交所「每日收盤行情-價格指數」(MI_INDEX type=IND):收盤後最早出現當日加權指數的官方來源。
+    實測 2026-12-01 14:15 已有當日收盤,同一時間 FMTQIK(官網與開放資料)和 FinMind 都還停在前一天。
+    不帶日期 = 最新交易日,所以休市日/盤中問到的仍是上一個交易日,不會誤判。回傳 (date, close, chg) 或 None。"""
+    j = http_json(twse_url("afterTrading/MI_INDEX", type="IND"), tries=2, timeout=40, gap=1.0)
+    d8 = str(j.get("date") or "")
+    if j.get("stat") != "OK" or not re.fullmatch(r"\d{8}", d8):
+        return None
+    for t in j.get("tables", []):
+        f = t.get("fields") or []
+        if "收盤指數" not in f:
+            continue
+        ic = f.index("收盤指數")
+        isg = f.index("漲跌(+/-)") if "漲跌(+/-)" in f else None
+        idf = f.index("漲跌點數") if "漲跌點數" in f else None
+        for row in t.get("data", []):
+            if str(row[0]).strip() != "發行量加權股價指數":
+                continue
+            close = num(row[ic])
+            diff = num(row[idf]) if idf is not None else None
+            sg = re.sub(r"<[^>]*>", "", str(row[isg])) if isg is not None else ""
+            chg = None if diff is None else (-diff if "-" in sg else diff)
+            if close:
+                return f"{d8[:4]}-{d8[4:6]}-{d8[6:]}", close, chg
+    return None
+
 def fetch_index_official(conn):
-    """加權指數日資料的官方備援(證交所開放資料 FMTQIK:當月每日成交量值、收盤指數、漲跌點數)。
-    整條管線的「交易日曆」與網頁的資料日期都以 index_daily 的加權指數為準;那一列原本只來自 FinMind,
-    FinMind 晚到,當天的全市場快照就跟著晚。這裡只「補缺」:FinMind 已有的日期不覆寫。"""
-    j = http_json("https://openapi.twse.com.tw/v1/exchangeReport/FMTQIK", tries=2, timeout=40, gap=1.0)
-    have = {r[0] for r in conn.execute("SELECT date FROM index_daily WHERE index_id='TAIEX' AND close IS NOT NULL")}
+    """加權指數日資料的官方備援。整條管線的「交易日曆」與網頁的資料日期都以 index_daily 的加權指數為準;
+    那一列原本只來自 FinMind —— FinMind 晚到(或額度用完)時,當天的全市場快照就跟著晚。
+    兩段都只「補缺」,FinMind 已有的完整列不覆寫:
+      1. 證交所收盤行情(MI_INDEX):最早,但只有收盤與漲跌 → 先讓今天成為交易日,快照得以開始;
+      2. 證交所開放資料(FMTQIK):較晚,帶成交量值 → 把第 1 步缺的量值補上。
+    回傳第 1 步「只有收盤價」補上的日期清單(呼叫端在快照沒抓成時要把它撤回,免得網頁切到今天卻是空的)。"""
+    cols = ["date", "index_id", "close", "spread", "volume", "amount"]
+    have = {r[0]: r[1] for r in conn.execute(
+        "SELECT date, amount FROM index_daily WHERE index_id='TAIEX' AND close IS NOT NULL")}
+    early = []
+    try:
+        r = _taiex_from_mi_index()
+        if r and r[0] not in have:
+            upsert(conn, "index_daily", [(r[0], "TAIEX", r[1], r[2], None, None)], cols)
+            have[r[0]] = None
+            early.append(r[0])
+            log(f"加權指數 {r[0]} 由證交所收盤行情先行補上(收 {r[1]});成交量值稍後補齊")
+    except Exception as e:
+        log(f"證交所收盤指數(MI_INDEX)取得失敗(改試開放資料): {repr(e)[:80]}")
+    try:
+        j = http_json("https://openapi.twse.com.tw/v1/exchangeReport/FMTQIK", tries=2, timeout=40, gap=1.0)
+    except Exception as e:
+        log(f"證交所開放資料 FMTQIK 取得失敗(略過): {repr(e)[:80]}")
+        j = []
     rows = []
     for x in j if isinstance(j, list) else []:
         d = str(x.get("Date") or "").strip()
@@ -1289,13 +1334,14 @@ def fetch_index_official(conn):
             continue
         date = f"{int(d[:3]) + 1911}-{d[3:5]}-{d[5:7]}"
         close, chg = num(x.get("TAIEX")), num(x.get("Change"))
-        if date in have or close is None:
-            continue
+        if close is None or (date in have and have[date] is not None):
+            continue                      # 已有完整列(含成交金額)→ 不動;沒有、或只有收盤價 → 補
         rows.append((date, "TAIEX", close, chg, num(x.get("TradeVolume")), num(x.get("TradeValue"))))
     if rows:
-        upsert(conn, "index_daily", rows, ["date", "index_id", "close", "spread", "volume", "amount"])
+        upsert(conn, "index_daily", rows, cols)
+        early = [d for d in early if d not in {r[0] for r in rows}]
         log(f"加權指數由證交所開放資料補上 {len(rows)} 日:{rows[0][0]} ~ {rows[-1][0]}(FinMind 尚未提供)")
-    return len(rows)
+    return early
 
 # ---------------------------------------------------------------- 邏輯
 def trading_days(conn, last_n=None):
@@ -1416,8 +1462,9 @@ def do_update():
         fetch_totals(conn, lookback)
     except Exception as e:
         log(f"指數/市場總計更新失敗(額度或網路,本輪以既有資料續跑): {repr(e)[:90]}")
+    early_idx = []
     try:
-        fetch_index_official(conn)     # 官方備援:FinMind 的指數列晚到時,今天也能先算交易日
+        early_idx = fetch_index_official(conn) or []   # 官方備援:FinMind 的指數列晚到時,今天也能先算交易日
     except Exception as e:
         log(f"官方指數備援失敗(略過): {repr(e)[:80]}")
     days = trading_days(conn)
@@ -1447,6 +1494,14 @@ def do_update():
     if miss:
         log(f"快照缺 {len(miss)} 日待補:{miss[0]} ~ {miss[-1]}")
         snapshot_days(conn, miss)
+    # 防呆:今天的指數列若是剛由官方備援「只憑收盤價」補上的,而全市場快照卻沒抓成(證交所/櫃買暫時失敗)
+    # → 把這一列撤回,下一輪再試。否則網頁會切到「今天」卻是一片空白。
+    for d in early_idx:
+        n = conn.execute("SELECT COUNT(*) FROM mkt_daily WHERE date=?", (d,)).fetchone()[0]
+        if n <= 500:
+            conn.execute("DELETE FROM index_daily WHERE date=? AND index_id='TAIEX' AND amount IS NULL", (d,))
+            conn.commit()
+            log(f"{d} 全市場快照尚未取得({n} 檔)→ 先撤回當日指數列,下一輪再試")
     # 盤後資料「分批公布」自癒:收盤價 ~13:35、三大法人(T86)~15:00-16:00、融資券 ~21:00。
     # 每 30 分排程若在早段先建了當日快照,晚公布的欄位會整片 NULL 且之後不再回補
     # (2026-07-24~29 散戶/法人數字因此缺漏)。修復:

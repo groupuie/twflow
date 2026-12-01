@@ -7,20 +7,64 @@
 
 ## 自動更新(GitHub Actions,零維護)
 
-`.github/workflows/daily.yml` 於**每交易日台北 22:05(14:05 UTC)**自動執行:
-抓當日盤後資料 → 重算全市場資金流 → 重建 `index.html` → 推送 gh-pages。
 全程跑在 GitHub 免費 CI 上,不需本機開著、也不消耗任何對話額度。
 
-資料庫(`data/funds.db`,含約一年歷史)以 Actions cache 保存於執行間;
-首次執行(無快取)會自動全量回補歷史,約 30–40 分鐘,之後每日為增量、約 1–2 分鐘。
+### 為什麼是「接力」而不是「定時」
+
+GitHub 自己的定時排程(`schedule`)自 **2026-08-27** 起全平台嚴重延遲:每條 cron 每天大約只觸發一次,
+而且比設定時間晚 8–12 小時(社群回報很多,非本 repo 獨有)。但**手動派工(`workflow_dispatch`)是即時的**,
+而且一個 workflow 可以派工給另一個。所以現在的設計不再指望定時器準時:
+
+```
+喚醒 wake.yml ──► 盤中採集 intraday.yml(先等到 08:45,採集到收盤)
+(一天一次就夠)            │ 13:36 準時派工
+                          ▼
+                    盤後更新 daily.yml(接力迴圈:每 30 分一輪,資料到齊即收工;
+                                        單一工作約 2.6 小時就換下一棒)
+```
+
+**喚醒的來源(越多越保險,每次喚醒都可以重複執行、不會重複派工):**
+
+1. `wake.yml` 裡的 24 條 cron(每小時一條。每條都會遲到,但錯開之後幾乎每個時段都會有一條響)
+2. 推任何一個 commit 到 **`kick` 分支**(外部鬧鐘按鈕:任何有推送權限的工具都能用)
+3. Actions 頁面 →「排程喚醒」→ **Run workflow**(手動)
+
+一天只要有一次喚醒落在台北 03:15–08:45,當天盤中採集就會準時 08:45 開始。
+完全沒有喚醒的日子,盤後資料仍會在下一次喚醒時補齊(各資料表「沒到才抓」,隔幾天才跑也會自己追上)。
+
+| workflow(在 gh-pages 分支的 `.github/workflows/`,main 的 `ci/` 是同一份副本) | 做什麼 |
+|---|---|
+| `wake.yml` 排程喚醒 | 看台北時間,把今天該跑、但還沒跑的叫起來(`sched.py wake`) |
+| `intraday.yml` 台股盤中採集 | 等到 08:45 → 每分鐘採集大盤/期貨/類股 → 推 `intraday` 分支 → 13:36 派工盤後更新 |
+| `daily.yml` 台股資金流量-每日更新 | `mode=loop`:每 30 分一輪直到當天盤後資料到齊;`mode=once`:只跑一輪(深夜/週末補資料用) |
+
+> 改 workflow 時三個地方要一致:gh-pages 的 `.github/workflows/`、main 的 `ci/`、
+> 以及 `kick` 分支裡的 `wake.yml`(由 push 觸發時,GitHub 用的是被推送那個分支上的檔案)。
+
+### 盤後資料是分批到的 — 頁面會告訴你到了哪些
+
+收盤行情(約 14:00–15:00)→ 三大法人(約 16:00)→ 融資券(約 21:00)→ 外資持股/借券(約 22:00)。
+頁首的「盤後資料到齊度」把每一批的狀態攤開;還沒到的欄位在自選股總表會加 `*` 並註明實際日期,
+不會讓半齊的畫面看起來像全部更新完了。
+
+### FinMind 額度
+
+免費註冊帳號每小時 600 次。`fetch_data.py` 用 60 分鐘滑動視窗記帳(`config.json` 的 `finmind_hourly_cap`,預設 560),
+快到上限就停手、下一輪再續;個股六個資料集採「資料集為主軸 + 哨兵探測」:還沒公布的資料集只花 2 次呼叫,
+公布後才整池補齊(103 檔 × 6 ≈ 620 次/天,分散在整個晚上)。
+
+資料庫(`data/funds.db`)以 Actions cache 保存於執行間;首次執行(無快取)會自動全量回補歷史(約 30–40 分鐘)。
 
 ### 一次性設定(只需做一次)
 
 1. 到 repo 的 **Settings → Secrets and variables → Actions → New repository secret**
 2. 名稱填 `FINMIND_TOKEN`,值填你的 FinMind API 金鑰,存檔。
-3. 完成。(推送 gh-pages 用的是 GitHub 內建的 `GITHUB_TOKEN`,不需另外設定。)
+3. 完成。(推送與派工用的是 GitHub 內建的 `GITHUB_TOKEN`,不需另外設定。)
 
-之後可到 **Actions** 分頁按 **Run workflow** 手動觸發一次驗證。
+### 人工維護的兩組月資料(熱錢羅盤)
+
+`config.json` → `hotmoney`:金管會「外資及陸資淨匯入」(每月 5 日左右公布)與央行「證券劃撥存款餘額」(每月 23 日左右公布)
+沒有即時的開放資料介面,需每月手動補一筆。落後 3 個月以上頁面會示警。
 
 ## 手動/本機執行
 
@@ -67,7 +111,11 @@ GITHUB_TOKEN=你的GitHubPAT(repo權限)
 | `deploy_page.py` | 一鍵部署(改完程式讓網頁跟著更新) |
 | `qa_adj.py` | 除權息/減資/分割還原正確性驗證 |
 | `deploy_github.py` | 以 git 推送 gh-pages |
-| `run_daily.py` | 每日更新入口(串接上述) |
+| `run_daily.py` | 單輪更新入口(抓資料 → 重建 → 有新資料才部署) |
+| `run_loop.py` | 盤後接力迴圈:每 30 分跑一輪 `run_daily.py`,當天資料到齊即收工 |
+| `sched.py` | 排程喚醒與派工邏輯(只在 GitHub Actions 裡執行) |
+| `intraday_collector.py` | 盤中採集器(GitHub Actions 版,推 `intraday` 分支) |
+| `ci/*.yml` | 三個 workflow 的副本(實際生效的在 gh-pages 分支 `.github/workflows/`) |
 | `collector_mis.py` | (選用)本機盤中即時採集器,在你自己的電腦執行 |
 | `config.json` | 自選股、族群、ETF 分類、現金池等設定 |
 | `assets/` | 內嵌用的圖表函式庫(plotly/echarts/chart.js) |
