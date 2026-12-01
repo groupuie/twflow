@@ -1279,10 +1279,12 @@ def fetch_cbc_pools(conn):
 def _taiex_from_mi_index():
     """證交所「每日收盤行情-價格指數」(MI_INDEX type=IND):收盤後最早出現當日加權指數的官方來源。
     實測 2026-12-01 14:15 已有當日收盤,同一時間 FMTQIK(官網與開放資料)和 FinMind 都還停在前一天。
-    不帶日期 = 最新交易日,所以休市日/盤中問到的仍是上一個交易日,不會誤判。回傳 (date, close, chg) 或 None。"""
-    j = http_json(twse_url("afterTrading/MI_INDEX", type="IND"), tries=2, timeout=40, gap=1.0)
+    指定「今天」去問:休市日或資料還沒產生時證交所回 stat≠OK → None,不會把前一天當成今天。
+    回傳 (date, close, chg) 或 None。"""
+    today8 = dt.datetime.now(TPE).strftime("%Y%m%d")
+    j = http_json(twse_url("afterTrading/MI_INDEX", date=today8, type="IND"), tries=2, timeout=40, gap=1.0)
     d8 = str(j.get("date") or "")
-    if j.get("stat") != "OK" or not re.fullmatch(r"\d{8}", d8):
+    if j.get("stat") != "OK" or d8 != today8:
         return None
     for t in j.get("tables", []):
         f = t.get("fields") or []
@@ -1321,7 +1323,7 @@ def fetch_index_official(conn):
             early.append(r[0])
             log(f"加權指數 {r[0]} 由證交所收盤行情先行補上(收 {r[1]});成交量值稍後補齊")
     except Exception as e:
-        log(f"證交所收盤指數(MI_INDEX)取得失敗(改試開放資料): {repr(e)[:80]}")
+        log(f"證交所收盤指數(MI_INDEX)取得失敗(改試開放資料): …{str(e)[-140:]}")
     try:
         j = http_json("https://openapi.twse.com.tw/v1/exchangeReport/FMTQIK", tries=2, timeout=40, gap=1.0)
     except Exception as e:
