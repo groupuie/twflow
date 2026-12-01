@@ -10,7 +10,8 @@
 
 什麼時候收工(擇一)
   - 今天的盤後資料全部到齊(run_daily 的 FINAL.complete)
-  - 到了 --end(預設 22:15)還沒齊 → 繼續等,最晚到 --hard-end(預設 23:45)
+  - 到了 --end(預設 22:15)還沒齊 → 繼續等,最晚到 --hard-end(預設 27:00 = 隔天凌晨 3 點;
+    證交所官網白天常擋雲端機房的連線,法人/融資券有時要到深夜才抓得到,所以跨過午夜繼續試)
   - 確認今天休市(15:30 之後最新交易日仍不是今天)
   - 這個工作快到 GitHub 單一工作 6 小時上限 → 印出 NEXT continue,由 workflow 重新派工接續
   - 這一輪證交所官網擋了這台機器的連線 → 下一個時段印出 NEXT continue,換一台機器(新 IP)接手
@@ -70,12 +71,13 @@ def main():
     ap.add_argument("--every", type=int, default=30, help="每幾分鐘一輪")
     ap.add_argument("--offset", type=int, default=10, help="對齊到每小時的第幾分(10 → :10/:40)")
     ap.add_argument("--end", default="22:15")
-    ap.add_argument("--hard-end", default="23:45")
+    ap.add_argument("--hard-end", default="27:00", help="最晚收工時間;可超過 24:00(27:00 = 隔天 03:00)")
     ap.add_argument("--max-hours", type=float, default=5.2, help="單一工作最長執行時數(GitHub 上限 6 小時)")
     a = ap.parse_args()
 
     t0 = time.time()
-    day0 = now().date()
+    # 這個迴圈負責哪一個交易日:凌晨 03:15 以前啟動的,一定是前一天的迴圈交棒過來的(還在等晚到的資料)
+    day0 = (now() - dt.timedelta(hours=3, minutes=15)).date()
     fails = rounds = 0
     while True:
         rounds += 1
@@ -93,13 +95,11 @@ def main():
             emit_next("done", "單輪模式")
             return
         t = now()
-        m = t.hour * 60 + t.minute
-        today = t.date().isoformat()
+        m = t.hour * 60 + t.minute + (t.date() - day0).days * 1440     # 從啟動那天 00:00 起算的分鐘數(跨過午夜會超過 1440)
+        today = day0.isoformat()                                         # 這個迴圈負責的那個交易日
         chips = fin.get("chips") or {}
-        traded = bool(fin.get("trading_day")) or chips.get("ref") == today
-        if t.date() != day0:
-            emit_next("done", "已跨日")
-            return
+        traded = (bool(fin.get("trading_day")) and t.date() == day0) or chips.get("ref") == today \
+            or fin.get("last_date") == today
         if fin.get("complete") and fin.get("last_date") == today:
             emit_next("done", f"{today} 盤後資料已全部到齊")
             return
@@ -107,7 +107,7 @@ def main():
             emit_next("done", "今天沒有交易資料(休市)")
             return
         if m >= hm(a.hard_end):
-            emit_next("done", f"已到最晚收工時間 {a.hard_end},仍有資料未到(半夜的補抓輪會接手)")
+            emit_next("done", f"已到最晚收工時間 {a.hard_end},仍有資料未到(之後的喚醒補抓輪會接手)")
             return
         if m >= hm(a.end) and not traded:
             emit_next("done", "非交易日")
@@ -121,18 +121,15 @@ def main():
         if fin.get("twse_blocked"):
             # 證交所官網偶爾會直接切斷雲端機房的連線(以 IP 為單位)。同一個工作從頭到尾是同一個 IP,
             # 留在這裡重試多半還是被擋 → 等到下一個時段,交給新的工作(新機器、新 IP)去跑。
-            say(f"證交所擋了這台機器的連線 → {nxt // 60:02d}:{nxt % 60:02d} 換一台機器再試")
+            say(f"證交所擋了這台機器的連線 → {nxt // 60 % 24:02d}:{nxt % 60:02d} 換一台機器再試")
             time.sleep(max(5, wait))
             emit_next("continue", "證交所連線被擋,換一台機器(新 IP)接手")
-            return
-        if nxt >= 24 * 60:
-            emit_next("done", "今日時段結束")
             return
         lab = {"price": "價格", "inst": "法人", "margin": "融資券", "foreign": "外資持股", "sbl": "借券", "daytrade": "當沖"}
         none = chips.get("none") or {}
         pend = [lab.get(k, k) for k, v in (chips.get("fresh") or {}).items()
                 if v + none.get(k, 0) < (chips.get("pool") or 0) * 0.95]
-        say(f"等到 {nxt // 60:02d}:{nxt % 60:02d} 再跑下一輪"
+        say(f"等到 {nxt // 60 % 24:02d}:{nxt % 60:02d} 再跑下一輪"
             + (f"(個股尚缺:{'、'.join(pend)})" if pend else "")
             + (f";FinMind 近 60 分 {fin.get('fm_used_60m')} 次" if fin.get("fm_used_60m") is not None else ""))
         time.sleep(max(5, wait))
