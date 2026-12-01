@@ -1,0 +1,61 @@
+name: 排程喚醒
+
+# GitHub 的定時排程(schedule)自 2026-08-27 起全平台嚴重延遲:每條 cron 每天約只觸發一次、晚 8~12 小時。
+# 所以這裡不指望它準時,而是放 24 條、每小時一條 —— 每條都會遲到,但錯開之後幾乎每個時段都會有一條響。
+# 每次喚醒做的事都一樣而且可以重複執行(sched.py wake:該跑的沒跑才啟動,已在跑的不重複派)。
+# 一天只要有「一次」喚醒落在 03:15–08:45,當天的盤中採集就會準時 08:45 開始,
+# 之後盤中 → 盤後是接力派工(workflow_dispatch,即時),不再經過定時器。
+
+on:
+  schedule:
+    - cron: '7 0 * * *'
+    - cron: '7 1 * * *'
+    - cron: '7 2 * * *'
+    - cron: '7 3 * * *'
+    - cron: '7 4 * * *'
+    - cron: '7 5 * * *'
+    - cron: '7 6 * * *'
+    - cron: '7 7 * * *'
+    - cron: '7 8 * * *'
+    - cron: '7 9 * * *'
+    - cron: '7 10 * * *'
+    - cron: '7 11 * * *'
+    - cron: '7 12 * * *'
+    - cron: '7 13 * * *'
+    - cron: '7 14 * * *'
+    - cron: '7 15 * * *'
+    - cron: '7 16 * * *'
+    - cron: '7 17 * * *'
+    - cron: '7 18 * * *'
+    - cron: '7 19 * * *'
+    - cron: '7 20 * * *'
+    - cron: '7 21 * * *'
+    - cron: '7 22 * * *'
+    - cron: '7 23 * * *'
+  push:
+    branches: [kick]          # 外部鬧鐘:任何工具推一個 commit 到 kick 分支 = 喚醒一次
+  workflow_dispatch: {}       # Actions 頁面手動按 Run workflow = 喚醒一次
+
+permissions:
+  contents: read
+  actions: write              # 用內建 GITHUB_TOKEN 派工給 intraday.yml / daily.yml
+
+concurrency:
+  group: twflow-wake
+  cancel-in-progress: false
+
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 取出派工程式(main 分支的 sched.py)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          sparse-checkout: sched.py
+          sparse-checkout-cone-mode: false
+      - name: 依台北時間把今天該跑的叫起來
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 sched.py wake
