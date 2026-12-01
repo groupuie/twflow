@@ -250,6 +250,33 @@ wf = series_map("watch_foreign", "ratio")
 ws = series_map("watch_sbl", "sbl_bal")
 wd = series_map("watch_daytrade", "dt_volume,dt_buy,dt_sell")
 
+# 盤後資料是分批到的:全市場快照(證交所/櫃買官方)的收盤 ~14:00、三大法人 ~16:00、融資券 ~21:00 先到,
+# FinMind 的個股六資料集通常更晚。用快照補上自選股還沒有的日期,總表就不會在下午/傍晚整排顯示「—」。
+for _sid in CONFIG["watchlist"]:
+    _days = hist.get(_sid, {})
+    for _d in D120:
+        _r = _days.get(_d)
+        if not _r:
+            continue
+        if _r.get("close") is not None and _d not in wp.setdefault(_sid, {}):
+            wp[_sid][_d] = (None, None, None, _r["close"], _r["chg"], _r["volume"], _r["amount"])
+        if _r.get("tot") is not None and _d not in wi.setdefault(_sid, {}):
+            wi[_sid][_d] = (_r["f"], _r["t"], _r["dl"])
+        if _r.get("mb") is not None and _d not in wm.setdefault(_sid, {}):
+            wm[_sid][_d] = (_r["mb"], _r["sb"])
+
+def asof(m, d):
+    """該日的值;當日還沒公布就往回找最近一筆。回傳 (值, 該值的日期)"""
+    if not m:
+        return None, None
+    if d in m:
+        return m[d], d
+    prior = [x for x in m if x < d]
+    if not prior:
+        return None, None
+    k = max(prior)
+    return m[k], k
+
 # 大小單分解(sponsor 解鎖後才有資料)
 bs_map = {}
 try:
@@ -275,16 +302,20 @@ for sid in CONFIG["watchlist"]:
         m_z.append(r1(cur - _pv) if (cur is not None and _pv is not None) else None)
         if cur is not None:
             _pv = cur
-    lastp = p.get(LAST)
+    # 各欄取「截至 LAST 的最新一筆」;不是 LAST 當天的,把實際日期記進 lag,網頁會標 * 提示
+    lastp, px_d = asof(p, LAST)
     chg = lastp[4] if lastp else None
     close = lastp[3] if lastp else None
     prev = (close - chg) if (close is not None and chg is not None) else None
-    ratio_now = wf.get(sid, {}).get(LAST)
-    ratio_20 = wf.get(sid, {}).get(prev20_anchor)
-    mb_now = wm.get(sid, {}).get(LAST)
-    mb_5 = wm.get(sid, {}).get(prev5_anchor)
-    sbl_now = ws.get(sid, {}).get(LAST)
-    sbl_5 = ws.get(sid, {}).get(prev5_anchor)
+    ratio_now, ratio_d = asof(wf.get(sid, {}), LAST)
+    ratio_20, _ = asof(wf.get(sid, {}), prev20_anchor)
+    mb_now, mb_d = asof(wm.get(sid, {}), LAST)
+    mb_5, _ = asof(wm.get(sid, {}), prev5_anchor)
+    sbl_now, sbl_d = asof(ws.get(sid, {}), LAST)
+    sbl_5, _ = asof(ws.get(sid, {}), prev5_anchor)
+    ins_days = [d for d in D120 if d in ins]          # 連買天數從「最後一個有法人資料的日子」往回數
+    lag = {k: v for k, v in (("px", px_d), ("ratio", ratio_d), ("mb", mb_d), ("sbl", sbl_d),
+                             ("inst", ins_days[-1] if ins_days else None)) if v and v != LAST}
     dt_pct = None
     for d in reversed(D120):
         r = wd.get(sid, {}).get(d)
@@ -292,11 +323,11 @@ for sid in CONFIG["watchlist"]:
             dt_pct = r2(r[0] / p[d][5] * 100)
             break
     fstreak = tstreak = 0
-    for d in reversed(D120):
+    for d in reversed(ins_days):
         v = ins.get(d)
         if v and (v[0] or 0) > 0: fstreak += 1
         else: break
-    for d in reversed(D120):
+    for d in reversed(ins_days):
         v = ins.get(d)
         if v and (v[1] or 0) > 0: tstreak += 1
         else: break
@@ -321,7 +352,7 @@ for sid in CONFIG["watchlist"]:
                 "sbl_chg5_z": rint(((sbl_now[0] or 0) - (sbl_5[0] or 0)) / 1000) if (sbl_now and sbl_5) else None,
                 "dt_pct": dt_pct, "fs": fstreak, "ts": tstreak,
                 "net5_z": rint(net5_z), "net20_z": rint(net20_z),
-                "p400": p400, "p400c": p400c}})
+                "p400": p400, "p400c": p400c, "lag": lag}})
 
 # ---------------------------------------------------------------- 金流總覽
 FG = CONFIG.get("etf_groups", {})
@@ -837,7 +868,10 @@ if cal_month:
         if abs(sigmaS) >= 0.1 * sum(abs(s) for s in svals) and sigmaS != 0:
             k_coef = fsc[cal_month] / sigmaS
 if k_coef is not None and k_coef <= 0:
-    cal_note = f"{cal_month} 官方淨匯入(+{fsc[cal_month]})與匯率方向(ΣS={round(sigmaS,1)})背離 — 資金匯入但停泊未買股,k<0 無效 → 本月分級顯示。背離本身即重要訊號。"
+    _n = fsc[cal_month]
+    cal_note = (f"{cal_month} 官方淨匯{'入' if _n > 0 else '出'}({_n:+})與匯率方向(ΣS={round(sigmaS,1)})背離 — "
+                + ("資金匯入但台幣沒有跟著升" if _n > 0 else "資金匯出但台幣沒有跟著貶")
+                + ",k<0 無效 → 本月分級顯示。背離本身即重要訊號。")
     k_coef = None
 graded = k_coef is None
 if graded and cal_note is None:
@@ -848,6 +882,13 @@ try:
               open(os.path.join(BASE_DIR, "data", "calibration.json"), "w", encoding="utf-8"), ensure_ascii=False)
 except Exception:
     pass
+
+def _month_gap(a, b):
+    """b 比 a 晚幾個月(兩者皆 YYYY-MM 開頭);算不出來回 None"""
+    try:
+        return (int(b[:4]) - int(a[:4])) * 12 + int(b[5:7]) - int(a[5:7])
+    except Exception:
+        return None
 
 # 近 20 交易日氣泡
 S60 = [abs(s) for s in (S_of(d) for d in D60) if s is not None]
@@ -948,18 +989,55 @@ hot = {
                    "v_yi": r1(spot_vol[vol_months[-1]] / 100.0) if vol_months else None},
     "cal": {"month": cal_month, "N": fsc.get(cal_month), "sigmaS": r2(sigmaS),
             "k": round(k_coef, 4) if k_coef is not None else None, "note": cal_note,
-            "src": (HM.get("fsc_sources") or [None])[0], "series": fsc},
+            "src": (HM.get("fsc_sources") or [None])[0], "series": fsc,
+            # 人工維護的月資料:落後幾個月要讓網頁看得到(正常是 1~2 個月;≥3 表示該更新了)
+            "lag_m": _month_gap(cal_month, dates_all[-1]) if (cal_month and dates_all) else None},
     "pools": {"foreign": pool_foreign, "draw": pool_draw,
-              "draw_note": HM.get("drawdown_note", ""), "read": pool_read},
+              "draw_note": HM.get("drawdown_note", ""), "read": pool_read,
+              "draw_lag_m": _month_gap(draw_m[-1], dates_all[-1]) if (draw_m and dates_all) else None},
     "flow_today": {"net_buy": hot_pts[-1]["x"], "f_hat": hot_pts[-1]["f"], "grade": hot_pts[-1]["g"],
                    "margin_chg": margin_chg[-1] if margin_chg else None},
 }
+
+# ---------------------------------------------------------------- 資料到齊度
+# 盤後資料分批公布(收盤 → 法人 → 融資券 → 外資持股/借券)。把「最新交易日哪些到了、哪些還沒」
+# 明白放進網頁,而不是讓半齊的畫面看起來像全部更新完了。只放「資料狀態」(到齊數),
+# 不放時間戳之類每次都變的東西 —— 這包東西會進資料指紋,狀態真的變了才會觸發部署。
+def _health():
+    try:
+        pool = [r[0] for r in q("SELECT stock_id FROM chip_price WHERE stock_id<>'TAIEX' "
+                                "GROUP BY stock_id HAVING COUNT(*)>=260")]
+        ph = ",".join("?" * len(pool)) or "''"
+        chips = {k: q(f"SELECT COUNT(DISTINCT stock_id) FROM {t} WHERE date=? AND stock_id IN ({ph})",
+                      LAST, *pool)[0][0]
+                 for k, t in (("price", "chip_price"), ("inst", "chip_inst"), ("margin", "chip_margin"),
+                              ("foreign", "chip_foreign"), ("sbl", "chip_sbl"), ("daytrade", "chip_daytrade"))}
+    except Exception:
+        pool, chips = [], {}
+    # 「已公布、但這檔當日沒有這項資料」的檔數(處置股不能當沖之類),由抓取端記在 chip_try
+    none = {}
+    try:
+        for k, t in (("price", "chip_price"), ("inst", "chip_inst"), ("margin", "chip_margin"),
+                     ("foreign", "chip_foreign"), ("sbl", "chip_sbl"), ("daytrade", "chip_daytrade")):
+            n = q(f"SELECT COUNT(*) FROM chip_try WHERE tbl=? AND ref=? AND stock_id IN ({ph}) "
+                  f"AND stock_id NOT IN (SELECT stock_id FROM {t} WHERE date>=?)", t, LAST, *pool, LAST)[0][0]
+            if n:
+                none[k] = n
+    except Exception:
+        none = {}
+    sn = q("SELECT COUNT(*), SUM(CASE WHEN total_net IS NOT NULL THEN 1 ELSE 0 END), "
+           "SUM(CASE WHEN margin_bal IS NOT NULL THEN 1 ELSE 0 END) FROM mkt_daily WHERE date=?", LAST)[0]
+    return {"pool": len(pool), "chips": chips, "none": none,
+            "snap": {"n": sn[0] or 0, "inst": sn[1] or 0, "margin": sn[2] or 0},
+            "mkt_inst": LAST in inst_by_date, "mkt_margin": LAST in margin_by_date,
+            "tpex_idx": (LAST, "TPEx") in idx,
+            "fut_inst": bool(q("SELECT 1 FROM fut_inst WHERE date=? LIMIT 1", LAST))}
 
 # ---------------------------------------------------------------- 組 payload
 payload = {
     "meta": {"last_date": LAST, "generated_at": dt.datetime.now(TPE).strftime("%Y-%m-%d %H:%M"),
              "snapshot_days": len(set(d for s in hist.values() for d in s)),
-             "tdcc_dates": tdcc_dates[-4:], "watchlist": CONFIG["watchlist"],
+             "tdcc_dates": tdcc_dates[-4:], "watchlist": CONFIG["watchlist"], "health": _health(),
              # 籌碼駕駛艙分檔位址(chips 分支,force-push 單一 commit;raw 有 CORS * 與 gzip)
              "chips_base": "https://raw.githubusercontent.com/{u}/{r}/{b}/".format(
                  u=CONFIG.get("github", {}).get("user", "groupuie"),

@@ -41,7 +41,8 @@ TAIFEX_BODY = json.dumps({"MarketType": "0", "SymbolType": "F", "KindID": "1", "
                           "ExpireMonth": "", "RowSize": "全部", "PageNo": "", "SortColumn": "", "AscDesc": "A"}).encode()
 
 def now_tp():
-    return dt.datetime.utcnow() + dt.timedelta(hours=8)
+    """台北牆鐘時間(naive datetime;全檔的時間比較都用它)"""
+    return dt.datetime.now(dt.timezone.utc).replace(tzinfo=None) + dt.timedelta(hours=8)
 
 def http_json(url, data=None, timeout=15, headers=None):
     h = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
@@ -63,12 +64,19 @@ def f(x):
 # ---------------- 資料抓取 ----------------
 def poll_mis(state):
     d = http_json(MIS)
+    today8 = now_tp().strftime("%Y%m%d")
     for x in d.get("msgArray", []):
         c, z, t = x.get("c"), f(x.get("z")), (x.get("t") or x.get("%") or "")
         if not z or len(t) < 5:
             continue
         key = "tw" if c == "t00" else "ot" if c == "o00" else None
         if not key:
+            continue
+        # 只收「今天」的報價。開盤前與休市日,MIS 回的是上一個交易日的收盤值(d=上一交易日);
+        # 以前照單全收,休市日準時啟動的話會把上一交易日的完整曲線蓋成一筆殘缺快照。
+        if (x.get("d") or "") != today8:
+            state["stale_date"] = x.get("d") or "?"
+            state["stale_n"] = state.get("stale_n", 0) + (1 if key == "tw" else 0)
             continue
         st = state.setdefault(key, {})
         st.update({"z": z, "t": t, "y": f(x.get("y")), "o": f(x.get("o")),
@@ -171,10 +179,39 @@ def push(payload):
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
-def skip_reason():
-    """備援排程防重:分支上已是今天的資料且(3分鐘內有更新=另一採集器在跑,或已標記完成)→ 不重複跑。"""
+def read_published():
+    """讀 intraday 分支上目前的 intraday.json。優先走 GitHub API(即時);raw 有 5 分鐘 CDN 快取,只當備援。"""
+    tok = _token()
+    if tok:
+        try:
+            return http_json(f"https://api.github.com/repos/{GH_USER}/{GH_REPO}/contents/{FILE}?ref={BRANCH}",
+                             timeout=12, headers={"Accept": "application/vnd.github.raw+json",
+                                                  "Authorization": "Bearer " + tok})
+        except Exception:
+            pass
+    return http_json(RAW_URL + "?guard=" + str(int(time.time())), timeout=10)
+
+def kick_daily():
+    """把盤後更新的接力迴圈叫起來(sched.py 會先確認沒有重複)。只在 GitHub Actions 裡有作用。"""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
     try:
-        d = http_json(RAW_URL + "?guard=" + str(int(time.time())), timeout=10)
+        r = subprocess.run([sys.executable, os.path.join(BASE, "sched.py"), "kick-daily"],
+                           capture_output=True, text=True, timeout=180)
+        print((r.stdout or "").strip() or (r.stderr or "")[-200:])
+    except Exception as e:
+        print("派工盤後更新失敗(喚醒排程會補上):", e)
+
+def gh_output(k, v):
+    out = os.environ.get("GITHUB_OUTPUT")
+    if out:
+        with open(out, "a", encoding="utf-8") as fh:
+            fh.write(f"{k}={v}\n")
+
+def skip_reason():
+    """防重:分支上已是今天的資料且(3分鐘內有更新=另一採集器在跑,或已標記完成)→ 不重複跑。"""
+    try:
+        d = read_published()
         if d.get("date") == now_tp().strftime("%Y-%m-%d"):
             if d.get("complete"):
                 return "今日資料已完成"
@@ -205,6 +242,7 @@ def main():
     if minutes is not None:
         end_poll = min(end_poll, t0 + dt.timedelta(minutes=minutes))
     last_push, n_poll, n_err = 0.0, 0, 0
+    kicked = False
     print(f"盤中採集啟動 {t0:%F %T}(台北)輪詢至 {end_poll:%H:%M} / 收尾期限 {hard_dead:%H:%M}")
 
     while True:
@@ -226,11 +264,21 @@ def main():
             print(f"MIS 失敗({n_err}):", e)
             if n_err >= 20:
                 print("連續失敗過多,提前收尾");  break
+        # 休市日:開盤 10 分鐘後 MIS 仍只有上一交易日的資料 → 今天沒開市,直接收工(不推送、不叫盤後迴圈)
+        if not state.get("series") and state.get("stale_n", 0) >= 3 and t.hour * 60 + t.minute >= 9 * 60 + 10:
+            print(f"今日休市(MIS 資料日仍為 {state.get('stale_date')}),採集結束")
+            gh_output("holiday", "true")
+            return
         if state.get("series") and time.time() - last_push >= PUSH_SEC:
             if push(build_payload(state)):
                 last_push = time.time()
                 tw = state.get("tw", {})
                 print(f"{t:%H:%M:%S} 已推送 · 加權 {tw.get('z')}({tw.get('t')})· {len(state['series'])} 分鐘點")
+        # 13:36 準時把盤後更新的接力迴圈叫起來(不靠 GitHub 的定時排程)
+        if not kicked and not once and minutes is None and state.get("series") \
+                and t.hour * 60 + t.minute >= 13 * 60 + 36:
+            kicked = True
+            kick_daily()
         if once:
             break
         time.sleep(POLL_SEC)
@@ -240,12 +288,18 @@ def main():
             and now_tp().hour * 60 + now_tp().minute >= 13 * 60 + 48:
         try:
             poll_mis(state);  poll_taifex(state)
-            print("晚啟動:已抓收盤快照,轉入官方回補")
+            print("晚啟動:已抓收盤快照,轉入官方回補" if state.get("series")
+                  else f"晚啟動:MIS 資料日為 {state.get('stale_date')},今天沒有交易資料")
         except Exception as e:
             print("晚啟動快照失敗:", e)
+        if not state.get("series") and state.get("stale_date"):
+            gh_output("holiday", "true")
 
     # 收盤收尾:等官方每5秒資料發布→回補→最終推送(測試模式亦嘗試一次)
     if state.get("series"):
+        if not kicked and not once and minutes is None:      # 晚啟動/提前收尾時補叫盤後迴圈
+            kicked = True
+            kick_daily()
         date_str = build_payload(state)["date"]
         ok = False
         if minutes is not None or once:

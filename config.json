@@ -19,7 +19,7 @@
   "watch_history_start": "2025-07-01",
   "chip_history_start": "2013-01-01",
   "chip_json_days": 900,
-  "chip_update_budget": 25,
+  "finmind_hourly_cap": 560,
   "snapshot_trading_days": 60,
   "flow_history_start": "2025-07-01",
   "scanner": {
@@ -319,24 +319,39 @@
       "2026-02": 38611,
       "2026-03": 39287,
       "2026-04": 43029,
-      "2026-05": 45039
+      "2026-05": 45039,
+      "2026-06": 44237,
+      "2026-07": 41823,
+      "2026-08": 45712,
+      "2026-09": 46981,
+      "2026-10": 41963
     },
-    "drawdown_note": "證券劃撥存款餘額(央行月公布,約每月22日;3-5月經新聞驗證,1-2月為趨勢內插,6月待公布後更新)",
+    "drawdown_note": "證券劃撥存款月底餘額(央行每月約 23 日公布上月數;3~10 月為央行公布數,1~2 月為趨勢內插)。此為人工維護的月頻資料",
     "drawdown_sources": [
-      "https://www.cna.com.tw/news/afe/202606180357.aspx",
-      "https://udn.com/news/story/7251/9575783"
+      "https://ctee.com.tw/news/20260923701890-430301",
+      "https://money.udn.com/money/story/5613/9840788",
+      "https://www.ctee.com.tw/news/20261123701677-430301"
     ],
     "fsc_net_inflow_usd_100m": {
-      "2026-03": -240.0,
-      "2026-04": 264.0,
-      "2026-05": 126.68,
-      "2026-06": 92.89
+      "2026-01": 93.94,
+      "2026-02": 115.13,
+      "2026-03": -30.55,
+      "2026-04": 264.2,
+      "2026-05": 208.77,
+      "2026-06": 116.34,
+      "2026-07": -29.26,
+      "2026-08": 166.65,
+      "2026-09": 178.7,
+      "2026-10": -64.61
     },
     "fsc_sources": [
-      "https://www.cna.com.tw/news/afe/202507040286.aspx"
+      "https://www.ctee.com.tw/news/20260907700477-430201",
+      "https://money.udn.com/money/story/5613/9796295",
+      "https://money.udn.com/money/story/5607/9860166"
     ],
     "judge_min_netbuy_yi": 50,
-    "judge_min_fxchg_pct": 0.05
+    "judge_min_fxchg_pct": 0.05,
+    "fsc_note": "金管會「外資及陸資淨匯入」月統計(每月約 5 日公布上月數;1~10 月合計 1,019.3 億美元,與金管會公布的累計數相符)。此為人工維護的月頻資料"
   },
   "github": {
     "repo": "twflow",

@@ -1,0 +1,59 @@
+name: 台股盤中採集
+
+# 由「排程喚醒」(wake.yml)派工啟動,不再自己掛定時器(GitHub 定時排程延遲 8~12 小時,掛了也沒用)。
+# 兩個工作:先等到 08:45(喚醒可能在凌晨就到),再開始採集;各自有獨立的 6 小時上限。
+# 採集器會在 13:36 把盤後更新(daily.yml)叫起來 —— 盤中 → 盤後是接力,不經過定時器。
+
+on:
+  workflow_dispatch: {}       # 也可在 Actions 頁手動啟動(盤中任何時間啟動都會從當下接著採)
+
+permissions:
+  contents: write             # 推送 intraday 分支(內建 GITHUB_TOKEN)
+  actions: write              # 派工盤後更新
+
+concurrency:
+  group: twflow-intraday
+  cancel-in-progress: false
+
+jobs:
+  wait:
+    name: 等到 08:45
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    outputs:
+      skip: ${{ steps.w.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          sparse-checkout: sched.py
+          sparse-checkout-cone-mode: false
+      - id: w
+        run: python3 sched.py wait-until 08:45
+
+  collect:
+    name: 盤中採集
+    needs: wait
+    if: needs.wait.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 358      # 08:45 → 14:40 約 5h55m
+    steps:
+      - name: 取出程式碼(main 分支)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: 安裝 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 盤中採集(輪詢證交所MIS/期交所,每分鐘推送 intraday 分支;13:36 派工盤後更新)
+        id: collect
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 intraday_collector.py
+      - name: 保險:採集異常結束時仍把盤後更新叫起來(休市日除外)
+        if: always() && steps.collect.outputs.holiday != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 sched.py kick-daily --after 13:30

@@ -46,6 +46,14 @@ header.top h1{font-size:19px;margin:0;font-weight:700}
 .badge{padding:2px 9px;border-radius:12px;font-size:12px;font-variant-numeric:tabular-nums}
 .badge.ok{background:rgba(12,163,12,.16);color:var(--up)}
 .badge.warn{background:rgba(250,178,25,.18);color:var(--amber)}
+/* 資料到齊度(盤後資料分批公布:哪些到了、哪些還在等,直接攤開給人看) */
+.hbar{display:flex;flex-wrap:wrap;gap:5px 6px;align-items:center;margin:-4px 0 12px;font-size:11.5px}
+.hbar .lb{color:var(--muted);margin-right:1px}
+.hbar .hp{border:1px solid var(--grid);border-radius:10px;padding:1px 8px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.hbar .hp.ok{color:var(--up);border-color:rgba(74,222,74,.28)}
+.hbar .hp.wait{color:var(--amber);border-color:rgba(250,178,25,.4)}
+.hbar .hp i{font-style:normal;color:var(--muted);margin-left:4px}
+sup.lagm{color:var(--amber);font-size:10px;margin-left:1px}
 button.ghost{background:none;border:1px solid var(--border);color:var(--ink2);border-radius:8px;padding:4px 11px;font-size:12px;cursor:pointer}
 button.ghost:hover{background:var(--chip)}
 nav.tabs{display:flex;gap:6px;margin:0 0 14px;flex-wrap:wrap;position:sticky;top:0;background:var(--page);z-index:30;padding:8px 0}
@@ -154,6 +162,7 @@ footer{margin-top:26px;color:var(--muted);font-size:12px;line-height:1.7}
     <span class="meta">綠=上漲/流入 · 紅=下跌/流出(美股板慣例)</span>
     <button class="ghost" id="themeBtn">深/淺色</button>
   </header>
+  <div class="hbar" id="healthbar"></div>
   <nav class="tabs">
     <button data-tab="flow" class="active">金流總覽</button>
     <button data-tab="hot">熱錢羅盤</button>
@@ -173,7 +182,7 @@ footer{margin-top:26px;color:var(--muted);font-size:12px;line-height:1.7}
         </span>
         <span class="sub" id="winnote" style="margin:0"></span>
       </h3>
-      <div class="note">「1日」=最新交易日全日法人淨額;「N 日」=近 N 個交易日加總;「自訂」可選任意起訖,<b>最早回溯至系統建置起始日(2025-07-01,全市場歷史可得的最早日)</b>。每晚 22:05 盤後更新、歷史持續累積。</div>
+      <div class="note">「1日」=最新交易日全日法人淨額;「N 日」=近 N 個交易日加總;「自訂」可選任意起訖,<b>最早回溯至系統建置起始日(2025-07-01,全市場歷史可得的最早日)</b>。盤後自動更新、歷史持續累積。</div>
     </div>
     <div class="card">
       <h3>追蹤範圍 — 全市場(淨流 ≥0.5 億自動入檔)+ <span style="color:#f43f5e">成交額 TOP20 闖入者</span>(自動)+ <span style="color:#22d3ee">自訂追蹤</span></h3>
@@ -185,7 +194,7 @@ footer{margin-top:26px;color:var(--muted);font-size:12px;line-height:1.7}
       </div>
       <div id="tokrow" style="display:none;margin-top:8px;gap:8px;align-items:center;flex-wrap:wrap">
         <input id="ghtok" type="password" class="sym" style="width:min(420px,90%);border-color:var(--amber)"
-          placeholder="貼上 GitHub token(gist 權限;只存在你這台瀏覽器,不會出現在網頁原始碼)">
+          placeholder="貼上 GitHub token(需此 repo 的內容寫入權限;只存在你這台瀏覽器,不會出現在網頁原始碼)">
         <button id="tokbtn" class="chip tabbtn" style="border:none">儲存 token</button>
       </div>
       <div class="note"><b style="color:#f43f5e">闖入者</b>=當日成交額 TOP20 中不在自選清單的標的,自動標紅、獨立類別 —— 抓市場當日異常。<b style="color:#22d3ee">自訂追蹤</b>=把任何代號釘進圖表(記在此瀏覽器;部署到 GitHub Pages 後可改用 gist 同步)。</div>
@@ -435,7 +444,7 @@ footer{margin-top:26px;color:var(--muted);font-size:12px;line-height:1.7}
   <footer>
     資料來源:FinMind、臺灣證券交易所(盤後統計+盤中 MIS 快照)、證券櫃檯買賣中心、臺灣期貨交易所(盤後+盤中報價)、集保結算所(股權分散表,每週更新)。
     類別/掃描/輪動之「金額」為估算(買賣超股數 × 當日收盤價);大盤法人金額、期貨口數為官方統計;盤中推估池流為迴歸反推、非官方數據。
-    自動更新:盤中每分鐘(09:00–13:45)、盤後 13:30–22:00 每 30 分(有新資料才更新)。本儀表板僅供研究參考,非投資建議。
+    自動更新:盤中每分鐘(09:00–13:45);盤後 13:40 起每 30 分一輪,當天資料到齊即止(有新資料才更新)。本儀表板僅供研究參考,非投資建議。
   </footer>
 </div>
 
@@ -511,8 +520,27 @@ const noAnim = {animation:{duration:0}, responsive:true, maintainAspectRatio:fal
 
 /* ---------- header ---------- */
 $('#statusBadge').textContent = '盤後資料 · ' + DATA.meta.last_date;
-$('#metaline').textContent = `盤後資料更新於 ${DATA.meta.generated_at}(台北)· 自動更新:盤中每分鐘、盤後每 30 分(13:30–22:00,有新資料才更新)` + (F.settle_note ? ` · ⚠ 鄰近台指期結算日(${F.settle_date})` : '');
+$('#metaline').textContent = `盤後資料更新於 ${DATA.meta.generated_at}(台北)· 自動更新:盤中每分鐘;盤後 13:40 起每 30 分一輪,到齊即止` + (F.settle_note ? ` · ⚠ 鄰近台指期結算日(${F.settle_date})` : '');
 if(F.settle_note) $('#statusBadge').className='badge warn';
+/* ---- 資料到齊度:盤後資料分批公布,把「到了/還在等」直接攤開 ---- */
+const FRESH_EXPECT_MIN = 15*60 + 30;      // 交易日幾點之後,頁面「應該」已經換成當天的盤後資料(台北)
+(function(){
+  const h = DATA.meta.health, el = document.getElementById('healthbar');
+  if(!h || !el){ if(el) el.style.display='none'; return; }
+  const P = h.pool||0, C = h.chips||{}, S = h.snap||{};
+  const Z = h.none||{};
+  const pill = (ok,txt,eta,tip) => `<span class="hp ${ok?'ok':'wait'}"${tip?` title="${tip}"`:''}>${ok?'✓':'…'} ${txt}${(!ok&&eta)?`<i>${eta}</i>`:''}</span>`;
+  // 到齊 = 已到 + 「確認當日無此資料」(例:處置股當天不能當沖)達 95%;細節放在滑鼠停留的說明裡
+  const part = (k,nm,eta) => { const n=C[k]||0, z=Z[k]||0, ok=P>0&&(n+z)>=P*0.95&&n>=P*0.8;
+    return pill(ok, ok?nm:`${nm} ${n}/${P}`, eta, `${n} 檔已到` + (z?`,另 ${z} 檔當天沒有這項資料(例如處置股不能當沖)`:'')); };
+  el.innerHTML = `<span class="lb">${(DATA.meta.last_date||'').slice(5)} 盤後資料到齊度</span>`
+    + pill(S.n>500, '收盤行情', '約 14:00')
+    + pill(!!h.mkt_inst && S.inst>S.n*0.3, '三大法人', '約 16:00')
+    + pill(!!h.mkt_margin && S.margin>S.n*0.5, '融資券', '約 21:00')
+    + (P ? `<span class="lb" style="margin-left:6px">個股籌碼 ${P} 檔</span>`
+        + part('price','價格','') + part('inst','法人','') + part('margin','融資券','')
+        + part('foreign','外資持股','') + part('sbl','借券','') + part('daytrade','當沖','') : '');
+})();
 /* ---- 資料新鮮度檢查(在瀏覽器端以「當下」判斷,避免『更新於』時間新、但資料其實過期而誤導) ---- */
 (function(){
   const ld = DATA.meta.last_date; if(!ld) return;
@@ -522,7 +550,7 @@ if(F.settle_note) $('#statusBadge').className='badge warn';
   // 期望的最新交易日(純以台北「日期」運算,兩邊都用 UTC-midnight 基準避免時區偏移)
   let exp = new Date(Date.UTC(tpe.getUTCFullYear(), tpe.getUTCMonth(), tpe.getUTCDate()));
   if(wknd(exp)){ while(wknd(exp)) exp.setUTCDate(exp.getUTCDate() - 1); }       // 週末→回推週五
-  else if(tpe.getUTCHours() < 15){ do { exp.setUTCDate(exp.getUTCDate() - 1); } while(wknd(exp)); } // 今日未收盤→前一交易日
+  else if(tpe.getUTCHours()*60 + tpe.getUTCMinutes() < FRESH_EXPECT_MIN){ do { exp.setUTCDate(exp.getUTCDate() - 1); } while(wknd(exp)); } // 當日盤後資料還沒到該出現的時間→期望前一交易日
   const p = ld.split('-'); const ldd = new Date(Date.UTC(+p[0], +p[1] - 1, +p[2]));
   let miss = 0, cur = new Date(exp);
   while(cur.getTime() > ldd.getTime()){ if(!wknd(cur)) miss++; cur.setUTCDate(cur.getUTCDate() - 1); }
@@ -589,7 +617,7 @@ async function saveCustom(list){
       if(sha) body.sha = sha;
       const r = await fetch(api, {method:'PUT', headers:hdr, body: JSON.stringify(body)});
       if(!r.ok) throw new Error('HTTP '+r.status+(r.status===401?'(token 無效)':r.status===404?'(token 缺 repo 權限)':''));
-      $('#customstat').textContent='✓ 已同步到 GitHub,今晚 22:05 更新後強制納入日檔';
+      $('#customstat').textContent='✓ 已同步到 GitHub,下一輪盤後更新後強制納入日檔';
     }catch(e){ $('#customstat').textContent='儲存失敗:'+e.message; return; }
   }else{
     try{ localStorage.setItem('twflow_custom', JSON.stringify(list)); }catch(e){}
@@ -1384,7 +1412,8 @@ window.addEventListener('resize', ()=>{ clearTimeout(_rzT);
 
   /* 現金池柱狀圖 */
   const dr = H.pools.draw||[], fr = H.pools.foreign||[];
-  $('#drawSub').textContent = (H.pools.draw_note||'') ;
+  $('#drawSub').textContent = (H.pools.draw_note||'')
+    + ((H.pools.draw_lag_m??0)>=3 ? ` ⚠ 最新一筆停在 ${dr.length?dr[dr.length-1].m:'—'}(落後 ${H.pools.draw_lag_m} 個月,待更新)` : '');
   reg('poolDraw', () => ({
     type:'bar',
     data:{labels:dr.map(p=>p.m.slice(2)), datasets:[{label:'月增減', data:dr.map(p=>p.chg),
@@ -1412,7 +1441,8 @@ window.addEventListener('resize', ()=>{ clearTimeout(_rzT);
     <div>ΣS(匯率×量)<b>${C.sigmaS==null?'—':sgn(C.sigmaS)}</b></div>
     <div>校正係數 k<b>${C.k==null?'—(分級顯示中)':C.k}</b></div></div>
     ${C.note?`<div class="small" style="margin-top:6px;color:var(--amber)">⚠ ${C.note}</div>`:''}
-    <div class="small" style="margin-top:6px">首月校正,誤差回測自下月起顯示;來源:<a href="${C.src||'#'}" target="_blank" style="color:var(--blue)">金管會公布(中央社)</a> · 已知月序列(億美元):${Object.entries(C.series||{}).map(([m,v])=>`${m.slice(5)}月 ${sgn(v)}`).join('、')}</div>`;
+    ${(C.lag_m??0)>=3?`<div class="small" style="margin-top:6px;color:var(--amber)">⚠ 校正用的官方數字停在 ${C.month}(落後 ${C.lag_m} 個月)。這組月資料是人工維護的,更新之前,羅盤上的「估計金額」只能當方向參考。</div>`:''}
+    <div class="small" style="margin-top:6px">校正月 = 金管會最新公布的那個月(每月 5 日左右公布上月數);來源:<a href="${C.src||'#'}" target="_blank" style="color:var(--blue)">金管會月統計(新聞整理)</a> · 已知月序列(億美元):${Object.entries(C.series||{}).map(([m,v])=>`${m.slice(5)}月 ${sgn(v)}`).join('、')}</div>`;
 
   tabCharts.hot = ['hotQuad','poolDraw','poolFor'];
 })();
@@ -1579,20 +1609,24 @@ buildScanner();
 /* ---------- 自選股 ---------- */
 (function(){
   const W = DATA.watch;
-  $('#watchSub').textContent = `法人買賣超單位:張 · 截至 ${DATA.meta.last_date}`;
+  // 盤後資料分批到:當日還沒公布的欄位先列前一筆,並標 *(lag 由後端提供,內容是該欄實際的資料日)
+  const lagm = (k,f) => (k.lag && k.lag[f]) ? `<sup class="lagm" title="當日尚未公布,此為 ${k.lag[f]} 的資料">*</sup>` : '';
+  const anyLag = W.some(w=>w.kpi.lag && Object.keys(w.kpi.lag).length);
+  $('#watchSub').innerHTML = `法人買賣超單位:張 · 截至 ${DATA.meta.last_date}`
+    + (anyLag ? ` · <span style="color:var(--amber)">＊=該欄當日資料尚未公布,暫列前一筆</span>(收盤約 14:00、法人約 16:00、融資券約 21:00、外資持股/借券約 22:00 後陸續到)` : '');
   const rows = W.map(w=>{const k=w.kpi; return `<tr>
     <td class="l"><span class="nm">${w.name}</span><span class="sid">${w.sid}</span><span class="tag">${w.ind}</span></td>
-    <td>${fN(k.close,nf2)}</td>
+    <td>${fN(k.close,nf2)}${lagm(k,'px')}</td>
     <td class="${cls(k.chg_pct)}">${pctS(k.chg_pct)}</td>
-    <td>${k.fs>0?`<b>${k.fs}日</b>`:'—'}</td>
-    <td>${k.ts>0?`<b>${k.ts}日</b>`:'—'}</td>
+    <td>${k.fs>0?`<b>${k.fs}日</b>`:'—'}${lagm(k,'inst')}</td>
+    <td>${k.ts>0?`<b>${k.ts}日</b>`:'—'}${lagm(k,'inst')}</td>
     <td class="${cls(k.net5_z)}">${sgn(k.net5_z,nf0)}</td>
     <td class="${cls(k.net20_z)}">${sgn(k.net20_z,nf0)}</td>
-    <td>${k.ratio==null?'—':nf2.format(k.ratio)+'%'}</td>
+    <td>${k.ratio==null?'—':nf2.format(k.ratio)+'%'}${lagm(k,'ratio')}</td>
     <td class="${cls(k.ratio_chg20)}">${k.ratio_chg20==null?'—':sgn(k.ratio_chg20,nf2)}</td>
-    <td>${fN(k.mb,nf0)}</td>
+    <td>${fN(k.mb,nf0)}${lagm(k,'mb')}</td>
     <td class="${cls(k.mb_chg5)}">${sgn(k.mb_chg5,nf0)}</td>
-    <td>${fN(k.sbl_z,nf0)}</td>
+    <td>${fN(k.sbl_z,nf0)}${lagm(k,'sbl')}</td>
     <td class="${cls(k.sbl_chg5_z)}">${sgn(k.sbl_chg5_z,nf0)}</td>
     <td>${k.dt_pct==null?'—':nf1.format(k.dt_pct)+'%'}</td>
     <td>${k.p400==null?'—':nf2.format(k.p400)+'%'}</td></tr>`;}).join('');
@@ -2927,8 +2961,9 @@ const CC_NOTE='<b>③成本分佈</b>=區間內日K的量價分佈(每根的量�
 function ckSubtitle(J,r,win){
   const dp = r.dtp==null?'—':r.dtp.toFixed(1)+'%';
   const gap = ((r.c/r.m240-1)*100);
-  document.getElementById('ckBadge').textContent = J.last;
-  document.getElementById('ckBadge').className = 'badge ok';
+  const ckStale = (J.last||'') < (DATA.meta.last_date||'');     // 這檔的長史還沒追上頁面的資料日
+  document.getElementById('ckBadge').textContent = ckStale ? (J.last + ' · 當日個股資料尚未到') : J.last;
+  document.getElementById('ckBadge').className = ckStale ? 'badge warn' : 'badge ok';
   // 富途式價格頭:大字未還原收盤 + 漲跌額/幅上色(手機第一眼要能讀到的三件事)
   const prev = (J._rows && r.i>0) ? J._rows[r.i-1].raw : null;
   const chg = (prev&&r.raw!=null) ? r.raw-prev : null;
@@ -3106,6 +3141,31 @@ loadIntraday(); setInterval(loadIntraday, 60000);
 /* ---------- 盤中大盤與推估池流:GitHub Actions 採集器(intraday 分支,免金鑰全自動)---------- */
 const MLIVE_URL = (F.github&&F.github.user)
   ? `https://raw.githubusercontent.com/${F.github.user}/${F.github.repo||'twflow'}/intraday/intraday.json` : null;
+/* 讀取順序:GitHub API(內容即時,最多慢 1 分鐘)→ raw(有 5 分鐘 CDN 快取,當備援)。
+   API 未登入每個 IP 每小時 60 次:盤中每 75 秒問一次(48 次/時),額度快見底就自動退回 raw,整點重置後再回來。 */
+const MLIVE_API = (F.github&&F.github.user)
+  ? `https://api.github.com/repos/${F.github.user}/${F.github.repo||'twflow'}/contents/intraday.json?ref=intraday` : null;
+let _mliveApiOff = 0, _mliveTokBad = false;
+async function fetchMktLive(){
+  if(MLIVE_API && Date.now() > _mliveApiOff){
+    try{
+      let tok=null; try{ tok=localStorage.getItem('gh_token'); }catch(e){}
+      const h = {'Accept':'application/vnd.github.raw+json'};
+      if(tok && !_mliveTokBad) h['Authorization'] = 'token '+tok;
+      const r = await fetch(MLIVE_API, {headers:h, cache:'no-store'});
+      if(r.status===401){ _mliveTokBad = true; }
+      const rem = parseInt(r.headers.get('x-ratelimit-remaining'), 10);
+      if(r.status===403 || r.status===429 || (!isNaN(rem) && rem < 4)){
+        const rs = parseInt(r.headers.get('x-ratelimit-reset'), 10);
+        _mliveApiOff = rs ? rs*1000 + 5000 : Date.now() + 15*60000;
+      }
+      if(r.ok){ const J = await r.json(); J._src = 'api'; return J; }
+    }catch(e){}
+  }
+  const r = await fetch(MLIVE_URL+'?v='+Math.floor(Date.now()/30000), {cache:'no-store'});
+  if(!r.ok) return null;
+  const J = await r.json(); J._src = 'raw'; return J;
+}
 let _mliveJ=null, _mliveDrawn='';
 function mliveActive(){   // 需要頻繁輪詢的時段:08:54–14:50(台北)平日
   const t=tpeNow(); if(t.getDay()===0||t.getDay()===6) return false;
@@ -3116,21 +3176,31 @@ async function loadMktLive(){
   if(document.visibilityState==='hidden') return;
   if(_mliveJ && _mliveJ.complete && !mliveActive()) return;   // 收盤資料已到手,盤外不再輪詢
   try{
-    const r = await fetch(MLIVE_URL+'?v='+Math.floor(Date.now()/30000), {cache:'no-store'});
-    if(!r.ok) return;
-    const J = await r.json();
+    const J = await fetchMktLive();
     if(!J || !J.series || !J.series.length || !(J.y&&J.y.tw)) return;
     _mliveJ=J; renderMktLive(J);
   }catch(e){}
 }
 function renderMktLive(J){
-  const key=J.updated+'|'+(window.innerWidth<680); if(key===_mliveDrawn) return; _mliveDrawn=key;
+  const key=J.updated+'|'+(window.innerWidth<680)+'|'+Math.floor(Date.now()/120000); if(key===_mliveDrawn) return; _mliveDrawn=key;   // 每 2 分鐘至少重畫一次,狀態警示才會跟著時間更新
   const MB=(window.innerWidth||1024)<680;
   const card=$('#mktLiveCard'); card.style.display='block';
   const yTW=J.y.tw, cur=J.cur||{}, z=cur.tw, live=!J.complete;
-  const today=tpeNow().toISOString().slice(0,10);
-  $('#mliveTs').textContent=(live?'● 盤中 ':'收盤 ')+(J.date===today?'':J.date+' ')+
-    (live?(cur.tw_t||''):'')+(live?'':' 完整曲線')+(J.official_tw?' ✓官方回補':'');
+  const tn=tpeNow(), p2=n=>String(n).padStart(2,'0');
+  const today=`${tn.getFullYear()}-${p2(tn.getMonth()+1)}-${p2(tn.getDate())}`;   // 台北日期(tpeNow 的本地讀值)
+  const hmNow=tn.getHours()*100+tn.getMinutes(), wkd=tn.getDay()>=1&&tn.getDay()<=5;
+  // 採集狀態要說實話:沒啟動、停更、沒收尾,都直接標出來(2026-09~11 採集器其實每天都在收盤後才啟動,畫面卻看不出來)
+  let warn='';
+  if(wkd && hmNow>=905 && hmNow<=1330 && J.date<today) warn='⚠ 今日盤中採集尚未啟動(休市日可忽略)· 顯示 ';
+  else if(live && J.date===today){
+    const age=(Date.now()-new Date(String(J.updated).replace(' ','T')+'+08:00').getTime())/60000;
+    if(hmNow<=1345 && age>6) warn=`⚠ 採集已 ${Math.round(age)} 分鐘未更新 · `;
+    else if(hmNow>1500) warn='⚠ 今日採集未完成收尾 · ';
+  }
+  $('#mliveTs').className='badge '+(warn?'warn':'ok');
+  $('#mliveTs').textContent=warn+(live?'● 盤中 ':'收盤 ')+(J.date===today?'':J.date+' ')+
+    (live?(cur.tw_t||''):'')+(live?'':' 完整曲線')+(J.official_tw?' ✓官方回補':'')+
+    ((live&&J._src==='raw')?' · 備援來源(最多慢 5 分)':'');
   // 推估池流量:反用脫鉤迴歸(chg = a + b·pf,pf 正=入池賣壓)→ pf=(chg−a)/b;顯示口徑翻轉(正=進場買)
   const dec=window.__DEC||decoupleCalc();
   const err=(dec&&dec.b)?Math.abs(dec.sig/dec.b):null;
@@ -3209,7 +3279,7 @@ function renderMktLive(J){
   Plotly.react('mlivechart',traces,lay,PCFG);
   $('#mliveNote').innerHTML=`<b>下方色帶=盤中現金池變化</b>(<span style="color:#38bdf8">藍=出池進場買</span>/<span style="color:#f59e0b">琥珀=入池賣壓</span>,與「資金水位」圖同口徑同色系,視窗起點=昨收歸零的累積水位)。<b>推估、非官方</b>:依近 ${dec?dec.n:'—'} 個交易日「指數日漲跌 ↔ 池單日流量」迴歸(百億≈${dec?Math.round(-dec.b*100):'—'} 點)把盤中指數漲跌反推成隱含池流量,截距依盤中進度攤提;誤差 ±${err?nf0.format(Math.round(err)):'—'} 億(1σ),實際盤後資料 13:30 起陸續公布、以下方各表為準。指數=證交所 MIS 約 5 秒快照(收盤後以官方每 5 秒指數回補${J.official_tw?',本圖已回補':''});<span style="color:rgba(232,121,249,.9)">紫線=台指期近月</span>(交易至 13:45,可見期貨領先/收斂)。盤中每分鐘由 GitHub Actions 自動採集推送。`;
 }
-if(MLIVE_URL){ loadMktLive(); setInterval(loadMktLive, 60000); }
+if(MLIVE_URL){ loadMktLive(); setInterval(loadMktLive, 75000); }
 
 applyTheme('dark');
 </script>

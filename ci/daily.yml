@@ -1,0 +1,81 @@
+name: 台股資金流量-每日更新
+
+# 由盤中採集在 13:36 派工(mode=loop):同一個工作裡每 30 分鐘跑一輪,直到當天盤後資料到齊才收工;
+# 單一工作跑滿約 2.5 小時就存檔、派工給下一棒接續(接力),全程不經過 GitHub 的定時排程。
+# 深夜與週末由「排程喚醒」偶爾派一輪 mode=once 補晚到的資料。
+
+on:
+  workflow_dispatch:          # 也可在 Actions 頁手動按「Run workflow」
+    inputs:
+      mode:
+        description: 'once=只跑一輪;loop=接力迴圈(每 30 分一輪,直到當天資料到齊)'
+        type: choice
+        options: [once, loop]
+        default: once
+
+permissions:
+  contents: write             # 推送 gh-pages / chips 分支(內建 GITHUB_TOKEN)
+  actions: write              # 接力:派工給下一棒
+
+concurrency:
+  group: twflow-daily
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: 取出程式碼(main 分支)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: 安裝 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 還原資料庫快取
+        uses: actions/cache/restore@v4
+        with:
+          path: data/funds.db
+          key: twflow-db-${{ github.run_id }}
+          restore-keys: |
+            twflow-db-
+
+      - name: 首次執行時全量回補歷史(無快取才跑)
+        env:
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+        run: |
+          if [ ! -f data/funds.db ]; then
+            echo "::notice::無資料庫快取,首次全量回補(約 30-40 分鐘,僅第一次)"
+            python3 fetch_data.py --backfill
+          else
+            echo "已從快取還原 data/funds.db"
+          fi
+
+      - name: 抓盤後資料 + 重建儀表板 + 有新資料才部署
+        id: loop
+        env:
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ inputs.mode }}" = "loop" ]; then
+            python3 run_loop.py --max-hours 2.6
+          else
+            python3 run_loop.py --once
+          fi
+
+      - name: 儲存資料庫快取(供下次增量)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data/funds.db
+          key: twflow-db-${{ github.run_id }}
+
+      - name: 接力:派工給下一棒接續
+        if: steps.loop.outputs.next == 'continue'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 sched.py dispatch daily.yml mode=loop

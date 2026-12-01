@@ -46,7 +46,7 @@ S = requests.Session()
 S.headers.update({"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
 
 def taipei_now():
-    return dt.datetime.utcnow() + dt.timedelta(hours=8)
+    return dt.datetime.now(dt.timezone.utc).replace(tzinfo=None) + dt.timedelta(hours=8)
 
 def in_session(t):
     if t.weekday() >= 5:

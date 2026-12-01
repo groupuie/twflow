@@ -57,7 +57,10 @@ def _throttle(domain, gap):
             time.sleep(wait)
         _domain_last[domain] = time.time()
 
-def http_json(url, headers=None, tries=3, timeout=75, gap=1.0):
+class RateLimited(RuntimeError):
+    """FinMind 額度用盡(402/429)或本地記帳已達保留上限 → 本次執行不再呼叫 FinMind。"""
+
+def http_json(url, headers=None, tries=3, timeout=75, gap=1.0, limit_raise=False):
     domain = urllib.parse.urlparse(url).netloc
     h = dict(UA)
     if headers:
@@ -75,7 +78,9 @@ def http_json(url, headers=None, tries=3, timeout=75, gap=1.0):
                 body = e.read()
             except Exception:
                 pass
-            if e.code in (402, 429):   # FinMind rate limit
+            if e.code in (402, 429):   # rate limit
+                if limit_raise:        # FinMind:交給 fm() 的斷路器決定,不在這裡傻等
+                    raise RateLimited(f"HTTP {e.code} {body[:80]!r}")
                 log(f"  rate-limited ({e.code}), sleep 70s ...")
                 time.sleep(70)
                 err = e
@@ -87,13 +92,119 @@ def http_json(url, headers=None, tries=3, timeout=75, gap=1.0):
             time.sleep(4 * (i + 1))
     raise RuntimeError(f"GET failed {url} -> {err}")
 
+# ---------------------------------------------------------------- FinMind 額度管理
+# register 等級 600 次/小時(以 token 計、滾動 60 分鐘)。
+# 舊版遇 402 是「每次呼叫睡 70 秒 × 重試 3 次」:額度一用罄,整輪卡 40~55 分鐘、後面的個股全記成失敗
+# (2026-08~11 的 CI 紀錄幾乎每個交易日都發生)。現在改成三道保險:
+#   1. 記帳  :近 60 分鐘的呼叫數存進 DB meta(跨次執行延續),到保留上限就不再呼叫。
+#   2. 對帳  :每次執行第一次呼叫前,先向 FinMind 查「本小時已用次數」(這個查詢不計額度),
+#             別處用同一把 token 耗掉的額度(本機、其他工具)也會算進來。
+#   3. 斷路器:向 FinMind 確認額度真的用完 → 本次執行不再打 FinMind;證交所/櫃買/期交所等其他來源照常,
+#             沒抓到的下一輪(30 分後)自然續抓。帳上還有額度卻收到 402(共用出口 IP 被限流)只短暫重試,
+#             單次執行累計被擋 60 次才停手。
+FM_CAP_DEFAULT = int(CONFIG.get("finmind_hourly_cap", 560))
+_FM = {"blocked": None, "n": 0, "win": None, "cap": FM_CAP_DEFAULT, "strikes": 0, "soft": 0, "synced": False}
+
+def _fm_load():
+    if _FM["win"] is not None:
+        return
+    _FM["win"] = {}
+    try:
+        c = sqlite3.connect(DB_PATH, timeout=60)
+        r = c.execute("SELECT value FROM meta WHERE key='fm_window'").fetchone()
+        c.close()
+        if r and r[0]:
+            _FM["win"] = {int(k): int(v) for k, v in json.loads(r[0]).items()}
+    except Exception:
+        pass
+
+def fm_used():
+    """近 60 分鐘已呼叫 FinMind 的次數(本地記帳)"""
+    _fm_load()
+    cut = int(time.time() // 60) - 60
+    for k in [k for k in _FM["win"] if k <= cut]:
+        del _FM["win"][k]
+    return sum(_FM["win"].values())
+
+def fm_save():
+    if _FM["win"] is None:
+        return
+    try:
+        c = sqlite3.connect(DB_PATH, timeout=60)
+        c.execute("INSERT OR REPLACE INTO meta VALUES('fm_window', ?)", (json.dumps(_FM["win"]),))
+        c.commit()
+        c.close()
+    except Exception:
+        pass
+
+def _fm_count():
+    _fm_load()
+    m = int(time.time() // 60)
+    _FM["win"][m] = _FM["win"].get(m, 0) + 1
+    _FM["n"] += 1
+    if _FM["n"] % 25 == 0:
+        fm_save()
+
+def fm_quota():
+    """向 FinMind 查本小時已用次數與上限(不計入額度);查不到回 (None, None)"""
+    try:
+        req = urllib.request.Request("https://api.web.finmindtrade.com/v2/user_info",
+                                     headers=dict(UA, Authorization="Bearer " + TOKEN))
+        with urllib.request.urlopen(req, timeout=20) as r:
+            j = json.loads(r.read().decode("utf-8", "replace"))
+        return j.get("user_count"), j.get("api_request_limit")
+    except Exception:
+        return None, None
+
+def _fm_sync():
+    """以 FinMind 回報的數字校正本地記帳,並依實際會員等級設定保留上限"""
+    used, limit = fm_quota()
+    if isinstance(limit, (int, float)) and limit > 0:
+        _FM["cap"] = int(min(FM_CAP_DEFAULT, limit - 40)) if limit <= 600 else int(limit * 0.93)
+    if isinstance(used, (int, float)):
+        local = fm_used()
+        if used > local:                       # 別處也在用同一把 token → 補記到現在這一分鐘(保守)
+            m = int(time.time() // 60)
+            _FM["win"][m] = _FM["win"].get(m, 0) + int(used - local)
+    return used, limit
+
+def _fm_trip(why):
+    _FM["blocked"] = why
+    log(f"FinMind 額度保護:{why} → 本次執行不再呼叫 FinMind(其他資料源照常),下一輪續抓")
+    fm_save()
+    raise RateLimited(why)
+
 def fm(dataset, **params):
-    """FinMind v4 data API"""
+    """FinMind v4 data API(含額度記帳與斷路器,說明見上)"""
+    if _FM["blocked"]:
+        raise RateLimited(_FM["blocked"])
+    if not _FM["synced"]:
+        _FM["synced"] = True
+        _fm_sync()
+    if fm_used() >= _FM["cap"]:
+        _fm_trip(f"近 60 分鐘已用 {fm_used()} 次,達保留上限 {_FM['cap']}")
     q = {"dataset": dataset}
     q.update({k: v for k, v in params.items() if v is not None})
     url = "https://api.finmindtrade.com/api/v4/data?" + urllib.parse.urlencode(q)
-    body = http_json(url, headers={"Authorization": "Bearer " + TOKEN}, gap=0.35)
-    return body.get("data") or []
+    for attempt in range(3):
+        _fm_count()
+        try:
+            body = http_json(url, headers={"Authorization": "Bearer " + TOKEN}, gap=0.35, limit_raise=True)
+            _FM["strikes"] = 0
+            return body.get("data") or []
+        except RateLimited as e:
+            _FM["strikes"] += 1
+            _FM["soft"] += 1
+            used, limit = _fm_sync()
+            known = isinstance(used, (int, float)) and isinstance(limit, (int, float))
+            if known and used >= limit - 5:
+                _fm_trip(f"伺服器回報本小時已用 {int(used)}/{int(limit)}")
+            # 走到這裡 = 帳上額度還有、卻被擋:是出口 IP 被限流(雲端主機共用 IP 會遇到),不是額度用完。
+            # 查得到額度就只重試、不輕易跳閘;查不到額度(無從分辨)或被擋太多次,才停手等下一輪。
+            if (not known and _FM["strikes"] >= 5) or _FM["soft"] >= 60:
+                _fm_trip(f"連續被擋({e});帳上額度 {used}/{limit},研判為出口 IP 限流")
+            time.sleep(2 + 3 * attempt)
+    raise RuntimeError(f"FinMind {dataset} 連續 402,暫時略過這一筆")
 
 def log(msg):
     print(f"[{dt.datetime.now(TPE).strftime('%H:%M:%S')}] {msg}", flush=True)
@@ -190,6 +301,11 @@ def fetch_indexes(conn, start):
         rows = fm("TaiwanStockPrice", data_id=idx, start_date=start)
         data = [(r["date"], idx, r.get("close"), r.get("spread"), r.get("Trading_Volume"), r.get("Trading_money")) for r in rows]
         upsert(conn, "index_daily", data, ["date", "index_id", "close", "spread", "volume", "amount"])
+        if idx == "TAIEX":      # 同一批資料順手鏡射進 chip_price(駕駛艙的指數疊加/超額動能用),省一次呼叫
+            upsert(conn, "chip_price",
+                   [(r["date"], idx, r.get("open"), r.get("max"), r.get("min"), r.get("close"),
+                     r.get("spread"), r.get("Trading_Volume"), r.get("Trading_money")) for r in rows],
+                   ["date", "stock_id", "open", "high", "low", "close", "spread", "volume", "amount"])
     log(f"index_daily 更新自 {start}")
 
 def fetch_totals(conn, start):
@@ -207,61 +323,9 @@ def fetch_totals(conn, start):
     upsert(conn, "margin_total", data, ["date", "item", "today_bal", "yes_bal"])
     log(f"市場總計(法人金額/融資券)更新自 {start}")
 
-def fetch_watch_stock(conn, sid, start, ref=None):
-    """ref(新鮮度參考日,見 data_ref_date):該表已達 ref → 跳過該 dataset 的 API 呼叫。
-    do_backfill 不傳 ref → 行為不變(整段抓)。"""
-    def go(table):
-        return not _fresh(conn, table, sid, ref)
-
-    if go("watch_price"):
-        rows = fm("TaiwanStockPrice", data_id=sid, start_date=start)
-        upsert(conn, "watch_price",
-               [(r["date"], sid, r.get("open"), r.get("max"), r.get("min"), r.get("close"), r.get("spread"),
-                 r.get("Trading_Volume"), r.get("Trading_money")) for r in rows],
-               ["date", "stock_id", "open", "high", "low", "close", "spread", "volume", "amount"])
-
-    if go("watch_inst"):
-        rows = fm("TaiwanStockInstitutionalInvestorsBuySell", data_id=sid, start_date=start)
-        per = {}
-        for r in rows:
-            d = per.setdefault(r["date"], {"f": 0.0, "t": 0.0, "d": 0.0})
-            net = (r.get("buy") or 0) - (r.get("sell") or 0)
-            n = r.get("name")
-            if n in ("Foreign_Investor", "Foreign_Dealer_Self"):
-                d["f"] += net
-            elif n == "Investment_Trust":
-                d["t"] += net
-            elif n in ("Dealer_self", "Dealer_Hedging"):
-                d["d"] += net
-        upsert(conn, "watch_inst", [(k, sid, v["f"], v["t"], v["d"]) for k, v in per.items()],
-               ["date", "stock_id", "foreign_net", "trust_net", "dealer_net"])
-
-    if go("watch_margin"):
-        rows = fm("TaiwanStockMarginPurchaseShortSale", data_id=sid, start_date=start)
-        upsert(conn, "watch_margin",
-               [(r["date"], sid, r.get("MarginPurchaseTodayBalance"), r.get("ShortSaleTodayBalance"), r.get("OffsetLoanAndShort")) for r in rows],
-               ["date", "stock_id", "margin_bal", "short_bal", "offset_ls"])
-
-    if go("watch_foreign"):
-        rows = fm("TaiwanStockShareholding", data_id=sid, start_date=start)
-        upsert(conn, "watch_foreign",
-               [(r["date"], sid, r.get("ForeignInvestmentSharesRatio"), r.get("ForeignInvestmentShares")) for r in rows],
-               ["date", "stock_id", "ratio", "shares"])
-
-    if go("watch_sbl"):
-        rows = fm("TaiwanDailyShortSaleBalances", data_id=sid, start_date=start)
-        upsert(conn, "watch_sbl",
-               [(r["date"], sid, r.get("SBLShortSalesCurrentDayBalance"), r.get("MarginShortSalesCurrentDayBalance")) for r in rows],
-               ["date", "stock_id", "sbl_bal", "margin_short_bal"])
-
-    if go("watch_daytrade"):
-        rows = fm("TaiwanStockDayTrading", data_id=sid, start_date=start)
-        upsert(conn, "watch_daytrade",
-               [(r["date"], sid, r.get("Volume"), r.get("BuyAmount"), r.get("SellAmount")) for r in rows],
-               ["date", "stock_id", "dt_volume", "dt_buy", "dt_sell"])
-
-# ================================================================ 籌碼駕駛艙長史(chip_*)
-# 與 watch_* 完全分離:watch_* 供既有自選股總表(D120 視窗),chip_* 供駕駛艙(2019 起長史)。
+# ================================================================ 個股六資料集(chip_* 長史)
+# chip_* 是唯一向 FinMind 抓個股資料的地方(駕駛艙長史,chip_history_start 起)。
+# 自選股總表用的 watch_*(D120 視窗)改由 chip_* 鏡射(mirror_watch_from_chip),不再各抓一次。
 CHIP_START = CONFIG.get("chip_history_start", "2019-01-01")
 CHIP_INDEX = "TAIEX"          # 加權指數也存進 chip_price,供超額動能/疊加線使用
 _SPLIT_CACHE = {}             # TaiwanStockSplitPrice 全市場一次抓,per-run 快取
@@ -313,93 +377,95 @@ def _split_rows():
             _SPLIT_CACHE["rows"] = []
     return _SPLIT_CACHE["rows"]
 
+# --- 六個資料集的單檔抓取器(回傳入庫筆數;RateLimited 往上拋)---------------------------
+def _f_price(conn, sid, st):
+    rows = fm("TaiwanStockPrice", data_id=sid, start_date=st)
+    return upsert(conn, "chip_price",
+                  [(r["date"], sid, r.get("open"), r.get("max"), r.get("min"), r.get("close"),
+                    r.get("spread"), r.get("Trading_Volume"), r.get("Trading_money")) for r in rows],
+                  ["date", "stock_id", "open", "high", "low", "close", "spread", "volume", "amount"])
+
+def _f_inst(conn, sid, st):
+    rows = fm("TaiwanStockInstitutionalInvestorsBuySell", data_id=sid, start_date=st)
+    per = {}
+    for r in rows:
+        d = per.setdefault(r["date"], {})
+        k = _INST_KEY.get(r.get("name"))
+        if k:
+            d[k] = d.get(k, 0.0) + ((r.get("buy") or 0) - (r.get("sell") or 0))
+    # 缺的類別留 None(不是 0)—— 見 _INST_KEY 的口徑沿革註解
+    return upsert(conn, "chip_inst",
+                  [(k, sid, v.get("f"), v.get("fd"), v.get("t"), v.get("ds"), v.get("dh"))
+                   for k, v in per.items()],
+                  ["date", "stock_id", "foreign_net", "fdealer_net", "trust_net", "dealer_self", "dealer_hedge"])
+
+def _f_margin(conn, sid, st):
+    rows = fm("TaiwanStockMarginPurchaseShortSale", data_id=sid, start_date=st)
+    return upsert(conn, "chip_margin",
+                  [(r["date"], sid, r.get("MarginPurchaseTodayBalance"), r.get("MarginPurchaseBuy"),
+                    r.get("MarginPurchaseSell"), r.get("ShortSaleTodayBalance"), r.get("ShortSaleSell"),
+                    r.get("ShortSaleBuy"), r.get("OffsetLoanAndShort")) for r in rows],
+                  ["date", "stock_id", "margin_bal", "margin_buy", "margin_sell",
+                   "short_bal", "short_sell", "short_cover", "offset_ls"])
+
+def _f_foreign(conn, sid, st):
+    rows = fm("TaiwanStockShareholding", data_id=sid, start_date=st)
+    return upsert(conn, "chip_foreign",
+                  [(r["date"], sid, r.get("ForeignInvestmentSharesRatio"), r.get("ForeignInvestmentShares"),
+                    r.get("NumberOfSharesIssued"), r.get("ForeignInvestmentRemainRatio")) for r in rows],
+                  ["date", "stock_id", "ratio", "shares", "issued", "remain_ratio"])
+
+def _f_sbl(conn, sid, st):
+    rows = fm("TaiwanDailyShortSaleBalances", data_id=sid, start_date=st)
+    return upsert(conn, "chip_sbl",
+                  [(r["date"], sid, r.get("SBLShortSalesCurrentDayBalance"), r.get("SBLShortSalesShortSales"),
+                    r.get("SBLShortSalesReturns"), r.get("MarginShortSalesCurrentDayBalance")) for r in rows],
+                  ["date", "stock_id", "sbl_bal", "sbl_short", "sbl_return", "margin_short_bal"])
+
+def _f_daytrade(conn, sid, st):
+    rows = fm("TaiwanStockDayTrading", data_id=sid, start_date=st)
+    # FinMind 會在「開盤前」就先放一列當日的空殼(Volume/金額全 0,只是當沖資格名單),
+    # 真正的當沖量收盤後才補上(2026-12-01 13:11 實測:當日列已存在、三欄皆 0)。
+    # 空殼一旦入庫,「最後日期已達參考日」的新鮮度判斷會把它當成已到位、整晚不再抓
+    # → 當日當沖量停在 0、「扣當沖真實換手」等於沒扣。所以全 0 列一律不入庫
+    # (真的零當沖與「沒有這一列」在畫面上等價),等真資料出現才算到位。
+    rows = [r for r in rows if (r.get("Volume") or 0) or (r.get("BuyAmount") or 0) or (r.get("SellAmount") or 0)]
+    return upsert(conn, "chip_daytrade",
+                  [(r["date"], sid, r.get("Volume"), r.get("BuyAmount"), r.get("SellAmount")) for r in rows],
+                  ["date", "stock_id", "dt_volume", "dt_buy", "dt_sell"])
+
+CHIP_DS = [("price", "chip_price", _f_price), ("inst", "chip_inst", _f_inst),
+           ("margin", "chip_margin", _f_margin), ("foreign", "chip_foreign", _f_foreign),
+           ("sbl", "chip_sbl", _f_sbl), ("daytrade", "chip_daytrade", _f_daytrade)]
+CHIP_DS_LABEL = {"price": "價格", "inst": "法人", "margin": "融資券",
+                 "foreign": "外資持股", "sbl": "借券", "daytrade": "當沖"}
+
 def fetch_chip_history(conn, sid, full=False, ref=None):
-    """單檔長史抓取(增量)。每個 dataset 獨立 try,單一失敗不影響其他;
-    因為逐表 upsert + 逐表 resume,中斷後重跑會從各表最後日期續抓,不會整段重來。
-    ref(新鮮度參考日):該表已達 ref → 跳過 API 呼叫(記「✓」)。
-    2026-08-07 run #92 標紅的根因:watch 90 + chip ~210 + 開頭 ~16 ≈ 316 次/輪 ×
-    每小時 2 輪 = 632 > FinMind register 600 次/hr → 22:00 輪開頭 402 致死。
-    凍結已到位的 dataset 後,尖峰時段呼叫數約砍半、資料齊備後趨近於零。"""
-    done, fail = [], []
-
-    def _step(name, table, fn):
-        """回傳 True=實際抓取, None=已新鮮跳過, False=失敗"""
+    """單檔六資料集(以「檔」為主軸)。用在:整段回補(新標的/起點變更)與 --chips --sid 手動補抓。
+    每個 dataset 獨立 try,單一失敗不影響其他;逐表 upsert + 逐表 resume,中斷後重跑會續抓。
+    額度用盡(RateLimited)直接往上拋,由呼叫端停止整輪。"""
+    done, fail, got_price = [], [], False
+    for key, table, fn in CHIP_DS:
+        if sid == CHIP_INDEX and key != "price":
+            break
         if not full and _fresh(conn, table, sid, ref):
-            done.append(f"{name}:✓")
-            return None
+            done.append(f"{key}:✓")
+            continue
         try:
-            st = _chip_resume(conn, table, sid, full=full)
-            n = fn(st)
-            done.append(f"{name}:{n}")
-            return True
+            done.append(f"{key}:{fn(conn, sid, _chip_resume(conn, table, sid, full=full))}")
+            got_price = got_price or key == "price"
+        except RateLimited:
+            raise
         except Exception as e:
-            fail.append(f"{name}({repr(e)[:60]})")
-            return False
-
-    def _price(st):
-        rows = fm("TaiwanStockPrice", data_id=sid, start_date=st)
-        return upsert(conn, "chip_price",
-                      [(r["date"], sid, r.get("open"), r.get("max"), r.get("min"), r.get("close"),
-                        r.get("spread"), r.get("Trading_Volume"), r.get("Trading_money")) for r in rows],
-                      ["date", "stock_id", "open", "high", "low", "close", "spread", "volume", "amount"])
-
-    def _inst(st):
-        rows = fm("TaiwanStockInstitutionalInvestorsBuySell", data_id=sid, start_date=st)
-        per = {}
-        for r in rows:
-            d = per.setdefault(r["date"], {})
-            k = _INST_KEY.get(r.get("name"))
-            if k:
-                d[k] = d.get(k, 0.0) + ((r.get("buy") or 0) - (r.get("sell") or 0))
-        # 缺的類別留 None(不是 0)—— 見 _INST_KEY 的口徑沿革註解
-        return upsert(conn, "chip_inst",
-                      [(k, sid, v.get("f"), v.get("fd"), v.get("t"), v.get("ds"), v.get("dh"))
-                       for k, v in per.items()],
-                      ["date", "stock_id", "foreign_net", "fdealer_net", "trust_net", "dealer_self", "dealer_hedge"])
-
-    def _margin(st):
-        rows = fm("TaiwanStockMarginPurchaseShortSale", data_id=sid, start_date=st)
-        return upsert(conn, "chip_margin",
-                      [(r["date"], sid, r.get("MarginPurchaseTodayBalance"), r.get("MarginPurchaseBuy"),
-                        r.get("MarginPurchaseSell"), r.get("ShortSaleTodayBalance"), r.get("ShortSaleSell"),
-                        r.get("ShortSaleBuy"), r.get("OffsetLoanAndShort")) for r in rows],
-                      ["date", "stock_id", "margin_bal", "margin_buy", "margin_sell",
-                       "short_bal", "short_sell", "short_cover", "offset_ls"])
-
-    def _foreign(st):
-        rows = fm("TaiwanStockShareholding", data_id=sid, start_date=st)
-        return upsert(conn, "chip_foreign",
-                      [(r["date"], sid, r.get("ForeignInvestmentSharesRatio"), r.get("ForeignInvestmentShares"),
-                        r.get("NumberOfSharesIssued"), r.get("ForeignInvestmentRemainRatio")) for r in rows],
-                      ["date", "stock_id", "ratio", "shares", "issued", "remain_ratio"])
-
-    def _sbl(st):
-        rows = fm("TaiwanDailyShortSaleBalances", data_id=sid, start_date=st)
-        return upsert(conn, "chip_sbl",
-                      [(r["date"], sid, r.get("SBLShortSalesCurrentDayBalance"), r.get("SBLShortSalesShortSales"),
-                        r.get("SBLShortSalesReturns"), r.get("MarginShortSalesCurrentDayBalance")) for r in rows],
-                      ["date", "stock_id", "sbl_bal", "sbl_short", "sbl_return", "margin_short_bal"])
-
-    def _daytrade(st):
-        rows = fm("TaiwanStockDayTrading", data_id=sid, start_date=st)
-        return upsert(conn, "chip_daytrade",
-                      [(r["date"], sid, r.get("Volume"), r.get("BuyAmount"), r.get("SellAmount")) for r in rows],
-                      ["date", "stock_id", "dt_volume", "dt_buy", "dt_sell"])
-
-    p = _step("price", "chip_price", _price)
-    if sid != CHIP_INDEX:
-        _step("inst", "chip_inst", _inst)
-        _step("margin", "chip_margin", _margin)
-        _step("foreign", "chip_foreign", _foreign)
-        _step("sbl", "chip_sbl", _sbl)
-        _step("daytrade", "chip_daytrade", _daytrade)
-        # 事件(除權息/減資/分割)只在價格「實際有抓」時查:事件只透過還原因子影響價格序列,
-        # 價格已新鮮 → 事件也等下次實抓再查,省每檔每輪 2 次呼叫。
-        if p:
-            try:
-                done.append(f"event:{fetch_chip_events(conn, sid)}")
-            except Exception as e:
-                fail.append(f"event({repr(e)[:60]})")
+            fail.append(f"{key}({repr(e)[:60]})")
+    if sid != CHIP_INDEX and got_price:
+        try:
+            done.append(f"event:{fetch_chip_events(conn, sid)}")
+            _try_mark(conn, sid, "event", "")
+        except RateLimited:
+            raise
+        except Exception as e:
+            fail.append(f"event({repr(e)[:60]})")
     log(f"  chip {sid}: {' '.join(done)}" + (f"  ⚠失敗 {' '.join(fail)}" if fail else ""))
     return not fail
 
@@ -502,51 +568,221 @@ def _chip_upd_table(conn):
     except sqlite3.OperationalError:
         pass
 
-def chip_history_all(conn, sids=None, budget=None):
-    """全清單長史更新。
+def _chip_try_table(conn):
+    """(檔, 表) 最近一次嘗試的紀錄:資料集已公布、但這檔抓不到新資料時,避免每輪都重打同一支 API。"""
+    conn.execute("CREATE TABLE IF NOT EXISTS chip_try(stock_id TEXT, tbl TEXT, ref TEXT, ts REAL, "
+                 "PRIMARY KEY(stock_id, tbl))")
 
-    起點追蹤是「每檔」的(chip_upd.start),不是全域旗標:
-      該檔記錄的起點 != config.chip_history_start → 這檔整段重抓一次,成功後記新起點。
-      舊版用全域 meta 旗標,和 budget 輪替併用時「全部完成」永遠湊不齊 →
-      每一輪都對 40 檔整段重抓、永不收斂;per-stock 追蹤讓重抓隨輪替自然攤平、抓完即止。
+def _try_mark(conn, sid, tbl, ref):
+    _chip_try_table(conn)
+    conn.execute("INSERT OR REPLACE INTO chip_try VALUES(?,?,?,?)", (sid, tbl, ref or "", time.time()))
 
-    budget:每輪最多更新幾檔(上限是「檔數」,實際呼叫數再經新鮮度跳過打折)。
-      FinMind register 600 次/hr 由 watch_*(90)+chip_*+開頭(~16)共同分攤,
-      預算 25 檔的最壞輪(全部過期,如週一開盤第一輪)≈ 16+90+25×7 = 281 次/輪;
-      次輪起已到位 dataset 凍結,實測遠低於此。資料全齊時整輪趨近 0 次。
-      新鮮的檔一樣記 chip_upd(視為完成)→ 輪替免費前進,收斂不受預算影響。"""
+_MKT_LABEL = {"twse": "上市", "tpex": "上櫃"}
+RETRY_GAP = 90 * 60        # 資料集已公布、這檔卻沒有新資料(停牌/無此業務)→ 90 分鐘內不重試
+EVENT_SWEEP_DAYS = 14      # 除權息/減資/分割事件的例行巡檢週期(天)
+EVENT_PER_ROUND = 25       # 每輪最多巡檢幾檔事件(每檔 2 次呼叫)
+
+def _needs_event_check(conn, sid):
+    """要不要查這檔的除權息/減資/分割事件。舊版是「每次抓價格就查」= 每檔每天 2 次呼叫;
+    其實只有兩種時候需要:
+      (a) 最近幾根出現「漲跌 ≠ 收盤差」—— 交易所調過參考價(除權息/減資/分割日的特徵),
+          而該日還沒有事件紀錄 → 立刻查(回傳 2);
+      (b) 距上次查詢超過 EVENT_SWEEP_DAYS 天 → 例行巡檢防漏(回傳 1)。"""
+    t = conn.execute("SELECT ref, ts FROM chip_try WHERE stock_id=? AND tbl='event'", (sid,)).fetchone()
+    rows = conn.execute("SELECT date, close, spread FROM chip_price WHERE stock_id=? AND close>0 "
+                        "ORDER BY date DESC LIMIT 4", (sid,)).fetchall()
+    for i in range(len(rows) - 1):
+        d, c, sp = rows[i]
+        pc = rows[i + 1][1]
+        if c is None or sp is None or not pc:
+            continue
+        if abs((c - sp) - pc) > max(0.011, pc * 0.0005):
+            if conn.execute("SELECT 1 FROM chip_event WHERE stock_id=? AND date=?", (sid, d)).fetchone():
+                continue
+            if t and t[0] == d and time.time() - (t[1] or 0) < 86400:
+                continue                       # 這個日期一天內已查過、FinMind 沒有對應事件 → 不重複查
+            return 2, d
+    if (not t) or (time.time() - (t[1] or 0) > EVENT_SWEEP_DAYS * 86400):
+        return 1, ""
+    return 0, ""
+
+def chip_update_round(conn, sids=None, max_full=12):
+    """個股六資料集的一輪增量更新。回傳狀態 dict(寫進 SUMMARY 與網頁的「資料到齊度」)。
+
+    舊版是「以檔為主軸 + 每輪輪替 N 檔」:每檔把六個資料集各打一次,不管那個資料集今天公布了沒。
+    盤後資料是分批公布的,下午大半時間多數呼叫都打在「還沒公布」的資料集上白白耗掉額度,
+    晚上融資券/外資持股出來時又只剩兩三輪、輪不完 → 駕駛艙多數個股永遠落後一兩天。
+
+    現在改成「以資料集為主軸 + 哨兵探測」:
+      1. 參考日 ref = 最新交易日(指數最新日;指數列晚到時,以哨兵個股的價格日為準)。
+      2. 對每個資料集:先看同市場(上市/上櫃分開,兩邊公布時間不同)有沒有任何一檔已到 ref;
+         沒有就只拿最前面兩檔當哨兵去問(2 次呼叫)。哨兵沒有 → 判定「尚未公布」,其餘整批不打。
+      3. 哨兵有了 → 才掃全池補齊。已到位的檔不花任何呼叫。
+    一個資料集每天對每檔只會成功抓一次:全池 103 檔 × 6 = 約 620 次/天,
+    分散在整個晚上,遠低於每小時 600 次的額度,而且每一檔當晚都會到齊。"""
     _chip_upd_table(conn)
+    _chip_try_table(conn)
+    pool = list(sids) if sids else chip_pool()
+    mk = {r[0]: (r[1] or "?") for r in conn.execute("SELECT stock_id, market FROM stock_info")}
+    st = {"pool": len(pool), "limited": None, "full": 0, "calls0": _FM["n"], "waiting": [], "errors": 0}
+    touched = set()
+    now_tp = dt.datetime.now(TPE)
+    today = now_tp.date().isoformat()
     ref = data_ref_date(conn)
-    if sids is None:
-        pool = chip_pool()
-        if budget:
-            wl = set(CONFIG["watchlist"])
-            seen = {r[0]: r[1] for r in conn.execute("SELECT stock_id,ts FROM chip_upd")}
-            rest = sorted([s for s in pool if s not in wl], key=lambda s: seen.get(s, ""))
-            sids = [s for s in pool if s in wl] + rest[:max(0, budget - len(wl))]
-        else:
-            sids = pool
-        sids = sids + [CHIP_INDEX]
-    starts = {r[0]: r[1] for r in conn.execute("SELECT stock_id,start FROM chip_upd")}
-    ok = 0
-    for i, sid in enumerate(sids, 1):
+    try:
+        # 加權指數長史(超額動能/疊加線用):平常由 fetch_indexes 順手鏡射進 chip_price,
+        # 這裡只補缺口 —— 包含「長史還沒抓過」(全新資料庫只有鏡射進來的近幾天)的情況
+        r = conn.execute("SELECT MIN(date) FROM chip_price WHERE stock_id=?", (CHIP_INDEX,)).fetchone()
+        shallow = (not r or not r[0] or
+                   r[0] > (dt.date.fromisoformat(CHIP_START) + dt.timedelta(days=20)).isoformat())
+        if shallow:
+            _f_price(conn, CHIP_INDEX, CHIP_START)
+        elif not _fresh(conn, "chip_price", CHIP_INDEX, ref):
+            _f_price(conn, CHIP_INDEX, _chip_resume(conn, "chip_price", CHIP_INDEX))
+
+        # 參考日探測:收盤後指數列若還沒進來,用哨兵個股的價格判斷「今天是不是已經有資料了」
+        if pool and now_tp.weekday() < 5 and (now_tp.hour, now_tp.minute) >= (13, 35) and (ref or "") < today:
+            s0 = pool[0]
+            if not _fresh(conn, "chip_price", s0, today):
+                _f_price(conn, s0, _chip_resume(conn, "chip_price", s0))
+                touched.add(s0)
+            r = conn.execute("SELECT MAX(date) FROM chip_price WHERE stock_id=?", (s0,)).fetchone()
+            if r and r[0] and r[0] > (ref or ""):
+                ref = r[0]
+
+        # 1) 整段回補:新加入的標的、或 chip_history_start 被往前調(每輪最多 max_full 檔,其餘下輪)
+        starts = {r[0]: r[1] for r in conn.execute("SELECT stock_id,start FROM chip_upd")}
+        need_full = [s for s in pool if starts.get(s) != CHIP_START]
+        cut = len(need_full) if max_full is None else max_full
+        for sid in need_full[:cut]:
+            if fetch_chip_history(conn, sid, full=True):
+                conn.execute("INSERT OR REPLACE INTO chip_upd VALUES(?,?,?)",
+                             (sid, dt.datetime.now(TPE).isoformat(), CHIP_START))
+                st["full"] += 1
+            touched.add(sid)
+            conn.commit()
+        waiting_full = set(need_full[cut:])
+        if waiting_full:
+            log(f"  整段回補尚有 {len(waiting_full)} 檔排隊(下一輪續)")
+
+        # 2) 增量:資料集為主軸 + 哨兵探測
+        tries = {(r[0], r[1]): (r[2], r[3]) for r in conn.execute("SELECT stock_id,tbl,ref,ts FROM chip_try")}
+        for key, table, fn in CHIP_DS:
+            stale = [s for s in pool if s not in waiting_full and not _fresh(conn, table, s, ref)]
+            if not stale:
+                continue
+            groups = {}
+            for s in stale:
+                groups.setdefault(mk.get(s, "?"), []).append(s)
+            for g, gs in groups.items():
+                arrived = len([s for s in pool if mk.get(s, "?") == g]) > len(gs)   # 同市場已有檔到位 = 已公布
+                probes = got = skipped = 0
+                for sid in gs:
+                    t = tries.get((sid, table))
+                    if arrived and t and t[0] == (ref or "") and time.time() - (t[1] or 0) < RETRY_GAP:
+                        skipped += 1
+                        continue
+                    if not arrived and probes >= 2:
+                        break
+                    was_arrived = arrived
+                    try:
+                        fn(conn, sid, _chip_resume(conn, table, sid))
+                    except RateLimited:
+                        raise
+                    except Exception as e:
+                        st["errors"] += 1
+                        log(f"  {sid} {key} 失敗(續下一檔): {repr(e)[:80]}")
+                        continue
+                    if key == "price":
+                        touched.add(sid)
+                    if _fresh(conn, table, sid, ref):
+                        arrived = True
+                        got += 1
+                    else:
+                        probes += 1
+                        if was_arrived:        # 資料集「已公布」卻抓不到這檔 → 記下來,90 分鐘內不重試
+                            _try_mark(conn, sid, table, ref)   # (哨兵在公布前的落空不記,否則公布後反而被跳過)
+                conn.commit()
+                lab = f"{CHIP_DS_LABEL[key]}/{_MKT_LABEL.get(g, g)}"
+                if not arrived:
+                    st["waiting"].append(lab)
+                    log(f"  {lab}:尚未公布(哨兵 {gs[:2]} 無 {ref} 資料)→ 其餘 {max(0, len(gs) - probes)} 檔本輪不打")
+                else:
+                    log(f"  {lab}:補齊 {got} 檔" + (f",{probes} 檔仍無新資料" if probes else "")
+                        + (f",{skipped} 檔 90 分內已試過" if skipped else ""))
+
+        # 3) 事件(除權息/減資/分割):有參考價調整痕跡的立刻查,其餘例行巡檢
+        cand = []
+        for sid in pool:
+            if sid in waiting_full:
+                continue
+            pr, d = _needs_event_check(conn, sid)
+            if pr:
+                cand.append((-pr, sid, d))
+        cand.sort()
+        for _, sid, d in cand[:EVENT_PER_ROUND]:
+            try:
+                fetch_chip_events(conn, sid)
+                touched.add(sid)
+            except RateLimited:
+                raise
+            except Exception as e:
+                log(f"  {sid} 事件查詢失敗(略過): {repr(e)[:70]}")
+            _try_mark(conn, sid, "event", d)
+        conn.commit()
+    except RateLimited as e:
+        st["limited"] = str(e)
+    # 4) 還原因子:價格有新列或事件有更新的檔才重算(純本機運算)
+    for sid in touched:
         try:
-            # 有資料但記錄起點與 config 不符(含從未記錄)→ 該檔整段重抓;全新檔由 resume 自然全抓
-            full = (sid != CHIP_INDEX) and (starts.get(sid) != CHIP_START)
-            if fetch_chip_history(conn, sid, full=full, ref=ref):
-                ok += 1
-                if sid != CHIP_INDEX:
-                    conn.execute("INSERT OR REPLACE INTO chip_upd VALUES(?,?,?)",
-                                 (sid, dt.datetime.now(TPE).isoformat(), CHIP_START))
             if sid != CHIP_INDEX:
                 rebuild_chip_adj(conn, sid)
         except Exception as e:
-            log(f"  chip {sid} 整檔失敗(續下一檔): {repr(e)[:90]}")
-        if i % 5 == 0:
-            conn.commit()
+            log(f"  {sid} 還原因子重算失敗: {repr(e)[:70]}")
     conn.commit()
-    log(f"籌碼長史({CHIP_START} 起): {ok}/{len(sids)} 檔完成")
-    return ok
+    st["ref"] = ref
+    st["fresh"] = {key: sum(1 for s in pool if _fresh(conn, table, s, ref)) for key, table, _ in CHIP_DS}
+    # 「這項資料已公布,但這檔當天就是沒有」(例:處置股當天不能當沖、暫停融資券)。
+    # 不把它們當成「還沒到」—— 否則每天都有兩三檔卡著,迴圈永遠等不到「到齊」,畫面也永遠顯示缺幾檔。
+    tr = {(r[0], r[1]) for r in conn.execute("SELECT stock_id,tbl FROM chip_try WHERE ref=?", (ref or "",))}
+    st["none"] = {key: sum(1 for s in pool if (s, table) in tr and not _fresh(conn, table, s, ref))
+                  for key, table, _ in CHIP_DS}
+    st["calls"] = _FM["n"] - st.pop("calls0")
+    log("個股資料到齊度(" + str(ref) + "):" + " ".join(
+        f"{CHIP_DS_LABEL[k]} {v}/{len(pool)}" + (f"(另 {st['none'][k]} 檔當日無)" if st["none"].get(k) else "")
+        for k, v in st["fresh"].items())
+        + f" · 本輪 FinMind {st['calls']} 次" + (f" · ⚠{st['limited']}" if st["limited"] else ""))
+    return st
+
+def mirror_watch_from_chip(conn):
+    """自選股總表用的 watch_* 六張表,直接由 chip_* 鏡射 —— 同一份 FinMind 資料不再抓第二遍
+    (舊版 15 檔 × 6 個資料集每輪各打一次,而且常出現 chip 到了、watch 沒到的不一致)。"""
+    wl = list(CONFIG["watchlist"])
+    if not wl:
+        return
+    start = CONFIG["watch_history_start"]
+    q = ",".join("?" * len(wl))
+    for wt, cols, sel, ct in (
+        ("watch_price", "date,stock_id,open,high,low,close,spread,volume,amount",
+         "date,stock_id,open,high,low,close,spread,volume,amount", "chip_price"),
+        ("watch_inst", "date,stock_id,foreign_net,trust_net,dealer_net",
+         "date,stock_id,COALESCE(foreign_net,0)+COALESCE(fdealer_net,0),COALESCE(trust_net,0),"
+         "COALESCE(dealer_self,0)+COALESCE(dealer_hedge,0)", "chip_inst"),
+        ("watch_margin", "date,stock_id,margin_bal,short_bal,offset_ls",
+         "date,stock_id,margin_bal,short_bal,offset_ls", "chip_margin"),
+        ("watch_foreign", "date,stock_id,ratio,shares", "date,stock_id,ratio,shares", "chip_foreign"),
+        ("watch_sbl", "date,stock_id,sbl_bal,margin_short_bal",
+         "date,stock_id,sbl_bal,margin_short_bal", "chip_sbl"),
+        ("watch_daytrade", "date,stock_id,dt_volume,dt_buy,dt_sell",
+         "date,stock_id,dt_volume,dt_buy,dt_sell", "chip_daytrade"),
+    ):
+        conn.execute(f"INSERT OR REPLACE INTO {wt}({cols}) SELECT {sel} FROM {ct} "
+                     f"WHERE date>=? AND stock_id IN ({q})", (start, *wl))
+    conn.commit()
+
+def chip_history_all(conn, sids=None, budget=None):
+    """(相容舊呼叫)等同 chip_update_round;budget 已不需要 —— 額度由 fm() 統一管理。"""
+    return chip_update_round(conn, sids=sids, max_full=None)
 
 # ---------------------------------------------------------------- TWSE 全市場快照
 def twse_url(path, **q):
@@ -906,9 +1142,12 @@ def fetch_stockfut_day(conn, date):
 # ---------------------------------------------------------------- 大小單分解(需 FinMind sponsor;register 自動略過)
 def _fm_probe(dataset, **params):
     """單次不重試的權限探測;回 (True, data) 或 (False, 錯誤字串)"""
+    if _FM["blocked"]:
+        return False, "額度保護中,略過探測"
     q = urllib.parse.urlencode(dict(dataset=dataset, **params))
     req = urllib.request.Request(f"https://api.finmindtrade.com/api/v4/data?{q}",
                                  headers={"Authorization": "Bearer " + TOKEN})
+    _fm_count()
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             return True, (json.load(r).get("data") or [])
@@ -977,10 +1216,17 @@ def fetch_ticks_bigsmall(conn):
     if not days:
         return
     d0 = days[-1]
+    # 權限探測一天一次就夠(register 等級每次探測都白耗 1 次額度;升級 sponsor 後隔天自動啟用)
+    today = dt.datetime.now(TPE).date().isoformat()
+    r = conn.execute("SELECT value FROM meta WHERE key='bigsmall_noaccess'").fetchone()
+    if r and r[0] == today:
+        return
     ok, res = _fm_probe("TaiwanStockPriceTick", data_id=CONFIG["watchlist"][0], date=d0)
     if not ok:
-        if "level is register" in str(res):
-            log("大小單分解:逐筆資料需 FinMind sponsor,本次略過(升級後自動啟用)")
+        if "level is register" in str(res) or "level is free" in str(res).lower():
+            conn.execute("INSERT OR REPLACE INTO meta VALUES('bigsmall_noaccess', ?)", (today,))
+            conn.commit()
+            log("大小單分解:逐筆資料需 FinMind sponsor,今日不再探測(升級後自動啟用)")
         else:
             log(f"大小單分解探測失敗,略過: {str(res)[:80]}")
         return
@@ -1029,6 +1275,28 @@ def fetch_cbc_pools(conn):
     except Exception as e:
         log(f"央行 EG47M01 失敗(沿用舊值): {repr(e)[:90]}")
 
+# ---------------------------------------------------------------- 官方指數備援
+def fetch_index_official(conn):
+    """加權指數日資料的官方備援(證交所開放資料 FMTQIK:當月每日成交量值、收盤指數、漲跌點數)。
+    整條管線的「交易日曆」與網頁的資料日期都以 index_daily 的加權指數為準;那一列原本只來自 FinMind,
+    FinMind 晚到,當天的全市場快照就跟著晚。這裡只「補缺」:FinMind 已有的日期不覆寫。"""
+    j = http_json("https://openapi.twse.com.tw/v1/exchangeReport/FMTQIK", tries=2, timeout=40, gap=1.0)
+    have = {r[0] for r in conn.execute("SELECT date FROM index_daily WHERE index_id='TAIEX' AND close IS NOT NULL")}
+    rows = []
+    for x in j if isinstance(j, list) else []:
+        d = str(x.get("Date") or "").strip()
+        if not re.fullmatch(r"\d{7}", d):
+            continue
+        date = f"{int(d[:3]) + 1911}-{d[3:5]}-{d[5:7]}"
+        close, chg = num(x.get("TAIEX")), num(x.get("Change"))
+        if date in have or close is None:
+            continue
+        rows.append((date, "TAIEX", close, chg, num(x.get("TradeVolume")), num(x.get("TradeValue"))))
+    if rows:
+        upsert(conn, "index_daily", rows, ["date", "index_id", "close", "spread", "volume", "amount"])
+        log(f"加權指數由證交所開放資料補上 {len(rows)} 日:{rows[0][0]} ~ {rows[-1][0]}(FinMind 尚未提供)")
+    return len(rows)
+
 # ---------------------------------------------------------------- 邏輯
 def trading_days(conn, last_n=None):
     rows = conn.execute("SELECT DISTINCT date FROM index_daily WHERE index_id='TAIEX' ORDER BY date").fetchall()
@@ -1043,35 +1311,50 @@ def do_backfill():
     conn = db()
     t0 = time.time()
     log("=== 回補開始 ===")
-    fetch_stock_info(conn)
     start = CONFIG["watch_history_start"]
-    fetch_indexes(conn, start)
-    fetch_totals(conn, start)
-    wl = CONFIG["watchlist"]
-    for i, sid in enumerate(wl, 1):
-        fetch_watch_stock(conn, sid, start)
-        log(f"自選股 {sid} 回補完成 ({i}/{len(wl)})")
+    # FinMind 的部分全部包 try:額度保護跳閘(RateLimited)時不讓整個回補中斷,
+    # 沒抓完的由之後每一輪 --update 接手(個股長史每輪續補 max_full 檔)。
+    for label, fn in (("股票清單", lambda: fetch_stock_info(conn)),
+                      ("指數", lambda: fetch_indexes(conn, start)),
+                      ("市場總計", lambda: fetch_totals(conn, start)),
+                      ("匯率", lambda: fetch_fx(conn, start)),
+                      ("期貨", lambda: fetch_futures(conn, start))):
+        try:
+            fn()
+        except Exception as e:
+            log(f"{label} 回補失敗(之後的增量更新會補): {repr(e)[:90]}")
+    try:
+        fetch_index_official(conn)
+    except Exception as e:
+        log(f"官方指數備援失敗(略過): {repr(e)[:80]}")
     # 全市場快照回補到 flow_history_start(完整資金流歷史窗,非只 60 天)
     flow_start = CONFIG.get("flow_history_start") or start
     snap_days = [d for d in trading_days(conn) if d >= flow_start]
     miss = missing_snapshot_days(conn, snap_days)
     log(f"全市場快照需回補 {len(miss)} 個交易日: {miss[0] if miss else '-'} ~ {miss[-1] if miss else '-'}")
     snapshot_days(conn, miss)
-    chip_history_all(conn)          # 籌碼駕駛艙長史(2019 起,首次約 15 檔×7 dataset ≈ 110 calls)
-    fetch_tdcc(conn)
-    fetch_fx(conn, start)
-    fetch_futures(conn, start)
-    # 權證分類成交(近 12 個交易日足夠供徽章/5日均)
     try:
-        fetch_market_stat(conn, [d for d in trading_days(conn)[-12:]])
+        chip_update_round(conn, max_full=None)   # 個股長史(chip_history_start 起;額度不夠就分幾輪補完)
+        mirror_watch_from_chip(conn)
     except Exception as e:
-        log(f"市場成交統計回補失敗(不影響其他): {e}")
-    fetch_cbc_pools(conn)
-    fetch_fut_map(conn)
+        log(f"個股長史回補異常(之後的增量更新會續補): {repr(e)[:90]}")
+    for label, fn in (("TDCC", lambda: fetch_tdcc(conn)),
+                      # 權證分類成交(近 12 個交易日足夠供徽章/5日均)
+                      ("市場成交統計", lambda: fetch_market_stat(conn, [d for d in trading_days(conn)[-12:]])),
+                      ("央行月資料", lambda: fetch_cbc_pools(conn)),
+                      ("個股期貨對照表", lambda: fetch_fut_map(conn))):
+        try:
+            fn()
+        except Exception as e:
+            log(f"{label} 回補失敗(不影響其他): {repr(e)[:90]}")
     for d in trading_days(conn)[-CONFIG.get("stockfut_backfill_days", 5):]:
-        fetch_stockfut_day(conn, d)
+        try:
+            fetch_stockfut_day(conn, d)
+        except Exception as e:
+            log(f"個股期貨 {d} 回補失敗: {repr(e)[:80]}")
     conn.execute("INSERT OR REPLACE INTO meta VALUES('last_backfill', ?)", (dt.datetime.now(TPE).isoformat(),))
     conn.commit()
+    fm_save()
     log(f"=== 回補完成,共 {time.time()-t0:.0f}s ===")
 
 def build_summary(conn):
@@ -1133,28 +1416,31 @@ def do_update():
         fetch_totals(conn, lookback)
     except Exception as e:
         log(f"指數/市場總計更新失敗(額度或網路,本輪以既有資料續跑): {repr(e)[:90]}")
+    try:
+        fetch_index_official(conn)     # 官方備援:FinMind 的指數列晚到時,今天也能先算交易日
+    except Exception as e:
+        log(f"官方指數備援失敗(略過): {repr(e)[:80]}")
     days = trading_days(conn)
-    is_trading = today in days
     # 每週一或 stock_info 空 → 更新股票清單
     if dt.datetime.now(TPE).weekday() == 0 or not conn.execute("SELECT 1 FROM stock_info LIMIT 1").fetchone():
-        fetch_stock_info(conn)
-    if is_trading:
-        ref = data_ref_date(conn)      # 新鮮度參考日:已到位的 dataset 這輪免抓
-        for sid in CONFIG["watchlist"]:
-            try:
-                fetch_watch_stock(conn, sid, lookback, ref=ref)
-            except Exception as e:
-                log(f"自選 {sid} 更新失敗(續下一檔): {repr(e)[:80]}")
-        log("自選股增量完成")
         try:
-            # 籌碼長史增量:預算=每輪檔數上限,實際呼叫再經新鮮度跳過打折(見 chip_history_all 註解)
-            chip_history_all(conn, budget=int(CONFIG.get("chip_update_budget", 25)))
+            fetch_stock_info(conn)
         except Exception as e:
-            log(f"籌碼長史更新異常(不影響其他): {e}")
-        try:
-            fetch_ticks_bigsmall(conn)
-        except Exception as e:
-            log(f"大小單分解異常(不影響其他): {e}")
+            log(f"股票清單更新失敗(沿用舊表): {repr(e)[:80]}")
+    # 個股六資料集。舊版用「今天是不是交易日」(today in days)把關:排程一旦拖過午夜才跑
+    # (GitHub 定時器自 2026-08-27 起每天晚 8~12 小時),today 變成隔天 → 判定非交易日 → 整段跳過,
+    # 自選股與駕駛艙就停在更舊的日期(2026-11-30 的資料即如此)。現在一律以「資料新不新」決定:
+    # 各表已到參考日就零呼叫,沒到才抓 —— 什麼時候跑、隔幾天才跑,都會自己追上。
+    chips = {}
+    try:
+        chips = chip_update_round(conn)
+        mirror_watch_from_chip(conn)
+    except Exception as e:
+        log(f"個股資料更新異常(不影響其他): {repr(e)[:120]}")
+    try:
+        fetch_ticks_bigsmall(conn)
+    except Exception as e:
+        log(f"大小單分解異常(不影響其他): {e}")
     # 補全市場快照:填補「flow 視窗內」所有缺的交易日(自癒),正常情況只差 0~1 天
     flow_days = [d for d in days if d >= flow_start]
     miss = missing_snapshot_days(conn, flow_days)
@@ -1181,8 +1467,11 @@ def do_update():
     if heal:
         log(f"盤後欄位未齊(法人/融資券),重抓 {len(heal)} 日快照:{heal}")
         snapshot_days(conn, heal)
-    fetch_fx(conn, lookback)
-    fetch_futures(conn, lookback)
+    for label, fn in (("匯率", fetch_fx), ("期貨", fetch_futures)):
+        try:
+            fn(conn, lookback)
+        except Exception as e:
+            log(f"{label}更新失敗(額度或網路,下輪續抓): {repr(e)[:90]}")
     # 市場成交統計(權證金額等):補最近缺的交易日
     have_ms = {r[0] for r in conn.execute("SELECT DISTINCT date FROM market_stat WHERE kind='認購'").fetchall()}
     need_ms = [x for x in days[-5:] if x not in have_ms]
@@ -1213,11 +1502,33 @@ def do_update():
         log(f"TDCC 更新失敗(不影響其他資料): {e}")
     conn.execute("INSERT OR REPLACE INTO meta VALUES('last_update', ?)", (dt.datetime.now(TPE).isoformat(),))
     conn.commit()
+    fm_save()
     s = build_summary(conn)
-    s["trading_day"] = is_trading
+    s["trading_day"] = today in trading_days(conn)
     s["today"] = today
+    # ---- 資料到齊度(供 run_loop.py 判斷「今天的盤後資料齊了沒、要不要繼續等」)----
+    last = s.get("last_date")
+    pool_n = chips.get("pool") or 0
+    fresh = chips.get("fresh") or {}
+    r = conn.execute("SELECT COUNT(*), SUM(CASE WHEN margin_bal IS NOT NULL THEN 1 ELSE 0 END), "
+                     "SUM(CASE WHEN total_net IS NOT NULL THEN 1 ELSE 0 END) FROM mkt_daily WHERE date=?",
+                     (last,)).fetchone()
+    n, mb, ti = (r[0] or 0), (r[1] or 0), (r[2] or 0)
+    snap_ok = n > 500 and mb >= n * 0.5 and ti >= n * 0.3
+    tot_ok = bool(conn.execute("SELECT 1 FROM inst_total WHERE date=? LIMIT 1", (last,)).fetchone()) and \
+        bool(conn.execute("SELECT 1 FROM margin_total WHERE date=? LIMIT 1", (last,)).fetchone())
+    none = chips.get("none") or {}
+    # 到齊 = 每個資料集「已到 + 確認當日無」≥ 95%,而且真的抓到的 ≥ 80%(防止大面積失敗被當成到齊)
+    chips_ok = bool(pool_n) and chips.get("ref") == last and all(
+        v + none.get(k, 0) >= pool_n * 0.95 and v >= pool_n * 0.8 for k, v in fresh.items())
+    s["chips"] = {"ref": chips.get("ref"), "pool": pool_n, "fresh": fresh, "none": none,
+                  "waiting": chips.get("waiting") or [], "limited": chips.get("limited"),
+                  "calls": chips.get("calls")}
+    s["snapshot"] = {"n": n, "margin": mb, "inst": ti}
+    s["fm_used_60m"] = fm_used()
+    s["complete"] = bool(snap_ok and tot_ok and chips_ok)
     print("SUMMARY " + json.dumps(s, ensure_ascii=False), flush=True)
-    log("=== 增量更新完成 ===")
+    log("=== 增量更新完成 ===" + ("(最新交易日資料已全部到齊)" if s["complete"] else ""))
     return s
 
 if __name__ == "__main__":
@@ -1233,7 +1544,15 @@ if __name__ == "__main__":
             fetch_indexes(c, (dt.datetime.now(TPE).date() - dt.timedelta(days=10)).isoformat())
         except Exception as e:
             log(f"指數更新失敗,以既有參考日續跑: {repr(e)[:80]}")
-        chip_history_all(c, [a.sid] if a.sid else None)
+        if a.sid:      # 指定單檔 = 強制把六個資料集都重抓一次(不看新鮮度)
+            fetch_chip_history(c, a.sid, full=False, ref=None)
+            if a.sid != CHIP_INDEX:
+                rebuild_chip_adj(c, a.sid)
+            c.commit()
+        else:
+            chip_update_round(c)
+        mirror_watch_from_chip(c)
+        fm_save()
     elif a.backfill:
         do_backfill()
     elif a.update:
