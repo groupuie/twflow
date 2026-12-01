@@ -535,8 +535,8 @@ const FRESH_EXPECT_MIN = 15*60 + 30;      // 交易日幾點之後,頁面「應�
     return pill(ok, ok?nm:`${nm} ${n}/${P}`, eta, `${n} 檔已到` + (z?`,另 ${z} 檔當天沒有這項資料(例如處置股不能當沖)`:'')); };
   el.innerHTML = `<span class="lb">${(DATA.meta.last_date||'').slice(5)} 盤後資料到齊度</span>`
     + pill(S.n>500, '收盤行情', '約 14:00')
-    + pill(!!h.mkt_inst && S.inst>S.n*0.3, '三大法人', '約 16:00')
-    + pill(!!h.mkt_margin && S.margin>S.n*0.5, '融資券', '約 21:00')
+    + pill(!!h.mkt_inst && S.inst>S.n*0.7, '三大法人', '約 16:00')
+    + pill(!!h.mkt_margin && S.margin>S.n*0.7, '融資券', '約 21:00')
     + (P ? `<span class="lb" style="margin-left:6px">個股籌碼 ${P} 檔</span>`
         + part('price','價格','') + part('inst','法人','') + part('margin','融資券','')
         + part('foreign','外資持股','') + part('sbl','借券','') + part('daytrade','當沖','') : '');

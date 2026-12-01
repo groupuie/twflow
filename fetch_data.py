@@ -936,17 +936,75 @@ def store_snapshot(conn, date, twse_out, tpex_out, margin_total_rows, inst_total
         upsert(conn, "inst_total", inst_total_rows, ["date", "name", "buy", "sell"])
     return n
 
+def _twse_quotes_openapi(date):
+    """上市個股日行情的備援來源:證交所開放資料(openapi.twse.com.tw,另一組主機)。
+    官網(www.twse.com.tw)白天常直接切斷雲端機房的連線 —— 2026-12-01 下午連續 4 台 GitHub 機器都被擋,
+    同一時間開放資料主機、櫃買、期交所、央行都連得上。這裡只有行情(收盤/漲跌/量值/開高低),
+    沒有法人與融資券;那兩層等官網連得上時再補。資料日期不是指定日 → 回 None。"""
+    j = http_json("https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL", tries=2, timeout=60, gap=1.0)
+    roc7 = f"{int(date[:4]) - 1911}{date[5:7]}{date[8:10]}"
+    out = {}
+    for x in j if isinstance(j, list) else []:
+        if str(x.get("Date") or "").strip() != roc7:
+            continue
+        sid = str(x.get("Code") or "").strip()
+        if not sid:
+            continue
+        out[sid] = {"name": str(x.get("Name") or "").strip(), "close": num(x.get("ClosingPrice")),
+                    "chg": num(x.get("Change")), "volume": num(x.get("TradeVolume")), "amount": num(x.get("TradeValue")),
+                    "open": num(x.get("OpeningPrice")), "high": num(x.get("HighestPrice")), "low": num(x.get("LowestPrice"))}
+    return out if len(out) > 500 else None
+
+# 盤後資料分三層:行情 → 法人 → 融資券。每一層都要「上市、上櫃兩邊都到了」才一起入庫。
+_LAYERS = (("法人", "total_net", ("foreign_net", "trust_net", "dealer_net", "total_net")),
+           ("融資券", "margin_bal", ("margin_bal", "margin_prev", "short_bal", "short_prev")))
+
+def _layer_gate(conn, d, twse_out, tpex_out):
+    """只到一邊的那一層先不入庫(櫃買通常比證交所早一小時公布法人;證交所被擋時差更久)。
+    否則網頁上的資金流向會有一段時間只算了上櫃、看起來卻像全市場。兩邊都到之後下一輪一起補上。"""
+    for lab, key, fields in _LAYERS:
+        have = []
+        for mkt, out in (("twse", twse_out), ("tpex", tpex_out)):
+            got = bool(out) and sum(1 for r in out.values() if r.get(key) is not None) > 50
+            if not got:
+                got = conn.execute(f"SELECT COUNT(*) FROM mkt_daily WHERE date=? AND market=? AND {key} IS NOT NULL",
+                                   (d, mkt)).fetchone()[0] > 50
+            have.append(got)
+        if all(have) or not any(have):
+            continue
+        n = 0
+        for out in (twse_out, tpex_out):
+            for r in (out or {}).values():
+                for f in fields:
+                    if r.pop(f, None) is not None:
+                        n += 1
+        if n:
+            log(f"  快照 {d}: {lab}只到{'上市' if have[0] else '上櫃'}一邊 → 這一層先不入庫,等兩邊到齊")
+
 def snapshot_days(conn, dates):
     """對缺少的交易日抓全市場快照(TWSE 與 TPEX 兩執行緒並行)"""
     results = {}
+    # 這一天資料庫裡還沒有上市的列 → 官網被擋時可以用開放資料先補行情(已有的不行:會把法人/融資券蓋成空白)
+    no_twse = {d: not conn.execute("SELECT 1 FROM mkt_daily WHERE date=? AND market='twse' LIMIT 1", (d,)).fetchone()
+               for d in dates}
     def work_twse():
         for d in dates:
             try:
+                if _NET["twse_fail"] >= 2:      # 這台機器已確定被擋 → 不再一天一天去撞(每次要白等 20 多秒)
+                    raise RuntimeError("本次執行證交所官網已連續被擋,略過直接連線")
                 results.setdefault(d, {})["twse"] = fetch_twse_day(d)
             except Exception as e:
                 _NET["twse_fail"] += 1
                 log(f"  TWSE {d} 失敗: …{str(e)[-150:]}")
-                results.setdefault(d, {})["twse"] = (None, None, None)
+                alt = None
+                if no_twse.get(d):
+                    try:
+                        alt = _twse_quotes_openapi(d)
+                    except Exception as e2:
+                        log(f"  TWSE {d} 開放資料備援也失敗: …{str(e2)[-100:]}")
+                if alt:
+                    log(f"  TWSE {d}: 行情改用證交所開放資料({len(alt)} 檔);法人與融資券等官網連得上再補")
+                results.setdefault(d, {})["twse"] = (alt, None, None)
     def work_tpex():
         for d in dates:
             try:
@@ -967,6 +1025,7 @@ def snapshot_days(conn, dates):
             # 舊版會先存半套(只有上櫃),網頁就切到「今天」卻少了所有上市股票。
             log(f"  快照 {d}: 只取得{'上市' if twse_out else '上櫃'}那一半 → 這一天先不建(不讓半套資料上頁面),下一輪再試")
             continue
+        _layer_gate(conn, d, twse_out, tpex_out)
         n = store_snapshot(conn, d, twse_out, tpex_out, mt_rows, it_rows)
         total += n
         log(f"  快照 {d}: {n} 檔")
@@ -1334,6 +1393,21 @@ def fetch_index_official(conn):
     except Exception as e:
         _NET["twse_fail"] += 1
         log(f"證交所收盤指數(MI_INDEX)取得失敗(改試開放資料): …{str(e)[-140:]}")
+        try:     # 官網被擋 → 開放資料主機的同一張表(較晚更新,但連得上)
+            today = dt.datetime.now(TPE).date().isoformat()
+            roc7 = f"{int(today[:4]) - 1911}{today[5:7]}{today[8:10]}"
+            for x in http_json("https://openapi.twse.com.tw/v1/exchangeReport/MI_INDEX", tries=2, timeout=40, gap=1.0):
+                if str(x.get("日期") or "").strip() == roc7 and str(x.get("指數") or "").strip() == "發行量加權股價指數":
+                    close, diff = num(x.get("收盤指數")), num(x.get("漲跌點數"))
+                    if close and today not in have:
+                        chg = None if diff is None else (-diff if "-" in str(x.get("漲跌") or "") else diff)
+                        upsert(conn, "index_daily", [(today, "TAIEX", close, chg, None, None)], cols)
+                        have[today] = None
+                        early.append(today)
+                        log(f"加權指數 {today} 由證交所開放資料(MI_INDEX)先行補上(收 {close})")
+                    break
+        except Exception as e2:
+            log(f"證交所開放資料 MI_INDEX 取得失敗(略過): …{str(e2)[-100:]}")
     try:
         j = http_json("https://openapi.twse.com.tw/v1/exchangeReport/FMTQIK", tries=2, timeout=40, gap=1.0)
     except Exception as e:
@@ -1529,7 +1603,7 @@ def do_update():
         n, mb, ti = (r[0] or 0), (r[1] or 0), (r[2] or 0)
         if n <= 500:
             continue                      # 空/殘缺日由上面的 missing 流程處理
-        if (d == today and mb < n * 0.5) or (d != today and (mb < n * 0.5 or ti < n * 0.3)):
+        if mb < n * 0.7 or ti < n * 0.7:     # 全到約 9 成;只到上櫃一邊約 4 成 → 7 成以下一律視為未齊
             heal.append(d)
     if heal:
         log(f"盤後欄位未齊(法人/融資券),重抓 {len(heal)} 日快照:{heal}")
@@ -1581,7 +1655,7 @@ def do_update():
                      "SUM(CASE WHEN total_net IS NOT NULL THEN 1 ELSE 0 END) FROM mkt_daily WHERE date=?",
                      (last,)).fetchone()
     n, mb, ti = (r[0] or 0), (r[1] or 0), (r[2] or 0)
-    snap_ok = n > 500 and mb >= n * 0.5 and ti >= n * 0.3
+    snap_ok = n > 500 and mb >= n * 0.7 and ti >= n * 0.7
     tot_ok = bool(conn.execute("SELECT 1 FROM inst_total WHERE date=? LIMIT 1", (last,)).fetchone()) and \
         bool(conn.execute("SELECT 1 FROM margin_total WHERE date=? LIMIT 1", (last,)).fetchone())
     none = chips.get("none") or {}
