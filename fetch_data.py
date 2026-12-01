@@ -668,23 +668,37 @@ def chip_update_round(conn, sids=None, max_full=12):
             log(f"  整段回補尚有 {len(waiting_full)} 檔排隊(下一輪續)")
 
         # 2) 增量:資料集為主軸 + 哨兵探測
+        #    每個(資料集 × 市場)先看「池內最新到哪一天」(best):
+        #      - 落後 best 的檔:資料一定存在(別檔已經有了)→ 直接補,不受哨兵限制。
+        #        系統停擺幾天後重新啟動、或上一輪額度用完只抓了一部分,靠這條一輪追上。
+        #      - 已追到 best、但 best 還沒到參考日的檔:拿最前面兩檔當哨兵去問;哨兵沒有 → 尚未公布,其餘不打。
         tries = {(r[0], r[1]): (r[2], r[3]) for r in conn.execute("SELECT stock_id,tbl,ref,ts FROM chip_try")}
         for key, table, fn in CHIP_DS:
-            stale = [s for s in pool if s not in waiting_full and not _fresh(conn, table, s, ref)]
-            if not stale:
+            lasts = {r[0]: (r[1] or "") for r in conn.execute(f"SELECT stock_id, MAX(date) FROM {table} GROUP BY stock_id")}
+            stale = [s for s in pool if s not in waiting_full and lasts.get(s, "") < (ref or "")]
+            if not stale or not ref:
                 continue
             groups = {}
             for s in stale:
                 groups.setdefault(mk.get(s, "?"), []).append(s)
             for g, gs in groups.items():
-                arrived = len([s for s in pool if mk.get(s, "?") == g]) > len(gs)   # 同市場已有檔到位 = 已公布
-                probes = got = skipped = 0
-                for sid in gs:
+                best = max(lasts.get(s, "") for s in pool if mk.get(s, "?") == g)
+                arrived = best >= ref                                     # 同市場已有檔到位 = 這個資料集今天已公布
+                order = sorted(gs, key=lambda s: lasts.get(s, "") >= best)  # 落後的排前面(sorted 穩定,原順序不變)
+                probes = got = skipped = caught = 0
+                best0, deferred, queue = best, [], list(order)
+                while queue:
+                    sid = queue.pop(0)
+                    retry = sid in deferred                   # 第二次機會:本輪中途出現了更新的一天
+                    is_behind = lasts.get(sid, "") < best
                     t = tries.get((sid, table))
-                    if arrived and t and t[0] == (ref or "") and time.time() - (t[1] or 0) < RETRY_GAP:
+                    if not retry and t and time.time() - (t[1] or 0) < RETRY_GAP and (
+                            (arrived and t[0] == ref) or (is_behind and t[0] == "<" + best)):
                         skipped += 1
+                        if is_behind and t[0] == "<" + best:
+                            deferred.append(sid)
                         continue
-                    if not arrived and probes >= 2:
+                    if not arrived and not is_behind and probes >= 2:
                         break
                     was_arrived = arrived
                     try:
@@ -697,21 +711,37 @@ def chip_update_round(conn, sids=None, max_full=12):
                         continue
                     if key == "price":
                         touched.add(sid)
-                    if _fresh(conn, table, sid, ref):
+                    r = conn.execute(f"SELECT MAX(date) FROM {table} WHERE stock_id=?", (sid,)).fetchone()
+                    new_last = (r[0] if r else None) or ""
+                    lasts[sid] = new_last
+                    if retry:
+                        skipped -= 1
+                    if new_last >= ref:
                         arrived = True
                         got += 1
                     else:
-                        probes += 1
-                        if was_arrived:        # 資料集「已公布」卻抓不到這檔 → 記下來,90 分鐘內不重試
-                            _try_mark(conn, sid, table, ref)   # (哨兵在公布前的落空不記,否則公布後反而被跳過)
+                        if is_behind:
+                            if new_last >= best:
+                                caught += 1
+                            else:              # 別檔有、這檔抓不到(停牌、處置中不能當沖…)→ 90 分內不重試
+                                _try_mark(conn, sid, table, "<" + best)
+                        else:
+                            probes += 1
+                        if was_arrived:        # 資料集「今天已公布」卻沒有這檔 → 記下來(哨兵在公布前的落空不記)
+                            _try_mark(conn, sid, table, ref)
+                    if new_last > best:
+                        best = new_last        # 帶回比池內更新的一天 → 後面的檔都算落後,同一輪補上
+                    if not queue and best > best0 and deferred:
+                        queue, best0 = [x for x in deferred if lasts.get(x, "") < best], best   # 先前因「90 分內試過」跳過的再給一次機會
                 conn.commit()
                 lab = f"{CHIP_DS_LABEL[key]}/{_MKT_LABEL.get(g, g)}"
+                tail = (f",追上舊資料 {caught} 檔(至 {best})" if caught else "") + \
+                       (f",{skipped} 檔 90 分內已試過" if skipped else "")
                 if not arrived:
                     st["waiting"].append(lab)
-                    log(f"  {lab}:尚未公布(哨兵 {gs[:2]} 無 {ref} 資料)→ 其餘 {max(0, len(gs) - probes)} 檔本輪不打")
+                    log(f"  {lab}:{ref} 尚未公布(哨兵無資料)" + tail)
                 else:
-                    log(f"  {lab}:補齊 {got} 檔" + (f",{probes} 檔仍無新資料" if probes else "")
-                        + (f",{skipped} 檔 90 分內已試過" if skipped else ""))
+                    log(f"  {lab}:補齊 {got} 檔" + (f",{probes} 檔仍無新資料" if probes else "") + tail)
 
         # 3) 事件(除權息/減資/分割):有參考價調整痕跡的立刻查,其餘例行巡檢
         cand = []
