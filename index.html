@@ -98,6 +98,8 @@ td .tag{display:inline-block;font-size:11px;color:var(--ink2);background:var(--c
 .chips .chip.tide.dash i{border-top-style:dashed}
 .chips .chip.tide.off{opacity:.45;border-style:dashed}
 .chips .chip.tide .est{font-size:10px;border:1px solid var(--c);border-radius:4px;padding:0 3px;margin-left:4px;opacity:.85}
+@media (max-width:680px){.chips.tidechips{gap:5px}.chips .chip.tide{padding:2px 6px;font-size:11px}
+  .chips .chip.tide i{width:9px;margin-right:3px}.chips .chip.tide .est{font-size:9px;padding:0 2px;margin-left:3px}}
 .catchip{display:inline-block;padding:1px 7px;border-radius:4px;font-size:11px}
 .note{color:var(--muted);font-size:11.5px;margin-top:8px;line-height:1.6}
 .wgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(480px,1fr));gap:14px}
@@ -964,7 +966,8 @@ function decoupleCalc(){
 /* ---- 池水位線:多日視窗=逐日水位;單日=近10日參考 ---- */
 function renderPoolTide(){
   const el = document.getElementById('pooltide'); if(!el) return;
-  const MB = (window.innerWidth||1024) < 680;
+  // 手機判斷與 CSS 的 @media (max-width:680px) 用同一把尺(有些內嵌瀏覽器的 innerWidth 與實際版面寬度不一致)
+  const MB = !!(window.matchMedia && window.matchMedia('(max-width:680px)').matches) || (window.innerWidth||1024) < 680;
   const D = F.daily_flows||{}; const dates = dailyDates();
   let use = winDates(); let mode = winLabel()+' 逐日';
   if(use.length < 2){ use = dates.slice(-10); mode = '近 10 日參考(視窗為單日)'; }
@@ -1050,7 +1053,7 @@ function renderPoolTide(){
         :'<b>資金水位</b>(↑進場買/↓賣壓退,與指數同向;視窗起點歸零累積,'+mode+')|<span style="color:#38bdf8">↑藍柱=單日進場買</span>/<span style="color:#f59e0b">↓琥珀柱=單日賣壓退</span>(柱=現金)'+(dec?' · <span style="color:#fbbf24">脫鉤'+(fdays.length?'▲▼'+fdays.length+'日':'—')+'(百億≈'+Math.round(-dec.b*100)+'點)</span>':''),
        xref:'paper', yref:'paper', x:0.01, y:1.16, showarrow:false,
        font:{size:MB?9.5:11.5, color:'#f59e0b'}, xanchor:'left'}],
-     xaxis:{type:'category', gridcolor:css('--grid'), tickfont:{size:9.5}},
+     xaxis:{type:'category', gridcolor:css('--grid'), tickfont:{size:9.5}, tickangle:0, nticks:MB?5:14},
      yaxis:{gridcolor:css('--grid'), zerolinecolor:'#777', tickformat:'~s', range:rCum,
        title:{text:MB?'進場累積':'資金水位=進場累積(億)', font:{size:10, color:css('--ink2')}}},
      yaxis3:{overlaying:'y', side:'right', range:rDay, showgrid:false, zeroline:false,
