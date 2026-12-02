@@ -775,6 +775,33 @@ sym_names["_FidxS"] = "指數期貨空單(臺指+小臺+微臺,法人OI)"
 sym_names["_FstkL"] = "股票期貨多單(合計,法人OI)"
 sym_names["_FstkS"] = "股票期貨空單(合計,法人OI)"
 
+# --- 力道線(部位口徑)用的 ETF 倍數:1 元 ETF 買賣超代表幾元的台股部位
+#     一般台股 ETF=1、台股正2=2、台股反1=−1、債券/海外/原物料=0(判斷順序與理由見 etf_expo.py)。
+#     現金線照舊(買賣金額原樣加總);力道線=個股 + ETF×倍數 + 三大法人指數期貨多空淨額(契約價值),由前端即時加總。
+import etf_expo as _ex
+try:
+    _etf_info = {r[0]: (r[1], r[2], r[3], r[4])
+                 for r in q("SELECT stock_id,name,ftype,foreign_flag,index_name FROM etf_info")}
+except Exception as _e:                       # 舊資料庫還沒有這張表 → 全部走類別表與名稱規則
+    _etf_info = {}
+    print("NOTE etf_info 表不存在或讀取失敗,ETF 倍數改用類別表與名稱規則:", repr(_e)[:80])
+_FXC = CONFIG.get("flow_exposure") or {}
+expo_w, _expo_src = {}, {}
+for _sid in sorted({s for dd in daily_flows.values() for s in dd if is_etf(s)}):
+    _w, _src = _ex.weight(_sid, sym_names.get(_sid), cat_of.get(_sid, "其他ETF"), _etf_info.get(_sid), _FXC,
+                          market=(info.get(_sid) or (None, None, None))[2])
+    expo_w[_sid] = _w
+    _expo_src[_sid] = _src
+_n_src = {}
+for _s in _expo_src.values():
+    _n_src[_s] = _n_src.get(_s, 0) + 1
+# 只靠「規則」猜、而且被當成台股部位(倍數≠0)的檔數 → 前端說明列出,讓不確定看得見
+_guess = sorted(s for s, src in _expo_src.items() if src == "規則" and expo_w[s] != 0)
+print(f"ETF 倍數:{len(expo_w)} 檔(官方 {_n_src.get('官方', 0)}、類別表 {_n_src.get('類別表', 0)}、"
+      f"規則 {_n_src.get('規則', 0)}、覆寫 {_n_src.get('覆寫', 0)});"
+      f"正2 {sum(1 for v in expo_w.values() if v == 2)} 檔、反1 {sum(1 for v in expo_w.values() if v == -1)} 檔、"
+      f"不計 {sum(1 for v in expo_w.values() if v == 0)} 檔;規則推測為台股者:{_guess or '無'}")
+
 # 權證成交金額(上市)— 認購+牛證=偏多熱度、認售+熊證=偏空熱度;無買賣超,僅成交金額
 _wk = {k: {d: a for d, a in q("SELECT date, amount FROM market_stat WHERE kind=? ORDER BY date", k)}
        for k in ("權證", "認購", "認售", "牛證", "熊證")}
@@ -811,6 +838,10 @@ flow = {
     "cats": flow_cats, "residual": r1(residual),
     "heat": {"sectors": heat_secs, "total_amt": r1(_total_amt)},
     "daily_flows": daily_flows, "sym_names": sym_names, "watchlist": CONFIG["watchlist"],
+    # 力道線:每檔 ETF 的台股部位倍數(1/2/−1/0)與判斷依據統計(官方/類別表/規則;guess=只靠規則猜成台股的代號)
+    "expo_w": expo_w,
+    "expo_meta": {"n": len(expo_w), "official": _n_src.get("官方", 0), "table": _n_src.get("類別表", 0),
+                  "rule": _n_src.get("規則", 0), "override": _n_src.get("覆寫", 0), "guess": _guess},
     "custom_symbols": custom_syms, "warrants": warr_out, "taiex": taiex_close,
     "github": {"user": _gh.get("user"), "repo": _gh.get("repo"), "branch": _gh.get("branch", "gh-pages")},
     "sankey": sankey, "persist": persist, "persist_dates": [D10[0], D10[-1]],

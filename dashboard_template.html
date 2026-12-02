@@ -90,6 +90,14 @@ td .tag{display:inline-block;font-size:11px;color:var(--ink2);background:var(--c
 .chips{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
 .chips .chip,.chip.tabbtn{border:1px solid var(--grid);background:var(--chip);color:var(--ink2);border-radius:7px;padding:4px 12px;font-size:12.5px;cursor:pointer;display:inline-block}
 .chips .chip.on{background:var(--blue);color:#fff;border-color:var(--blue);font-weight:600}
+/* 資金水位圖的線條開關:同時當圖例(顏色=線色)與讀數(視窗累積值);關掉=變淡+虛框 */
+.chips.tidechips{margin:8px 0 2px;gap:6px}
+.chips .chip.tide{padding:3px 9px;font-size:12px;background:transparent;border-color:var(--c);color:var(--c);user-select:none}
+.chips .chip.tide b{font-weight:600;font-variant-numeric:tabular-nums}
+.chips .chip.tide i{display:inline-block;width:14px;height:0;border-top:2px solid var(--c);vertical-align:middle;margin-right:5px}
+.chips .chip.tide.dash i{border-top-style:dashed}
+.chips .chip.tide.off{opacity:.45;border-style:dashed}
+.chips .chip.tide .est{font-size:10px;border:1px solid var(--c);border-radius:4px;padding:0 3px;margin-left:4px;opacity:.85}
 .catchip{display:inline-block;padding:1px 7px;border-radius:4px;font-size:11px}
 .note{color:var(--muted);font-size:11.5px;margin-top:8px;line-height:1.6}
 .wgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(480px,1fr));gap:14px}
@@ -216,16 +224,19 @@ footer{margin-top:26px;color:var(--muted);font-size:12px;line-height:1.7}
       <h3 style="display:flex;flex-wrap:wrap;align-items:center;gap:10px">目的地對照 — 機構 × 散戶雙口徑(含 Σ 現金池下軌)
         <span id="warrChip" class="chip" style="display:none;font-size:11.5px;padding:3px 10px;border-color:var(--amber);color:var(--amber)"></span></h3>
       <div id="dest" style="height:430px"></div>
-      <div id="pooltide" style="height:170px;margin-top:2px"></div>
+      <div class="chips tidechips" id="tideChips"></div>
+      <div id="pooltide" style="height:210px;margin-top:2px"></div>
+      <div class="small" id="tideLegend" style="margin-top:4px"></div>
       <div class="small" id="consvNote" style="margin-top:6px;color:var(--muted)"></div>
       <div class="note"><b>口徑</b>:深色段=三大法人買賣超(機構,官方<b>盤後</b>);淺色段=(融資增減−融券增減)×收盤估算(信用散戶,官方<b>盤後</b>,僅涵蓋信用交易散戶)。
       <b>電子族群</b>=自訂族群對照表優先(晶圓代工/IC設計/記憶體/封測/設備材料/AI伺服器/散熱/PCB/光通訊…,config 可自行增修),未列標的依官方產業別歸入「半導體其他/零組件其他/電子其他」等備援類別。
-      <b>期貨多單/空單(指數、個股)</b>=期交所三大法人<b>未平倉部位增減 × 每口市值</b>(指數=臺指期+小臺+微臺,個股=股票期貨合計;用 Δ口數計錢、排除既有部位的價格漂移)。判讀:<b>多單加碼=綠(右)、多單減碼=紅(左);空單加碼=紅(左)、空單回補=綠(右)</b>——右側永遠是偏多力量。期貨買賣以保證金交割、口徑與現貨價金不同,故列示比對但<b>不入現金池</b>;結算日(每月第三個週三)前後未平倉因契約到期會出現機械性大增減,<b>跨結算視窗的期貨多空判讀請打折</b>(圖上會自動加⚠);選擇權因權利金買賣≠多空方向,不列入以免誤讀。
+      <b>期貨多單/空單(指數、個股)</b>=期交所三大法人<b>未平倉部位增減 × 每口市值</b>(指數=臺指期+小臺+微臺,個股=股票期貨合計;用 Δ口數計錢、排除既有部位的價格漂移)。判讀:<b>多單加碼=綠(右)、多單減碼=紅(左);空單加碼=紅(左)、空單回補=綠(右)</b>——右側永遠是偏多力量。期貨買賣以保證金交割、口徑與現貨價金不同,故列示比對但<b>不入現金池</b>(指數期貨另以契約價值計入下方的「力道線」);結算日(每月第三個週三)前後未平倉因契約到期會出現機械性大增減,<b>跨結算視窗的期貨多空判讀請打折</b>(圖上會自動加⚠);選擇權因權利金買賣≠多空方向,不列入以免誤讀。
       <b>權證</b>只公布成交金額、無買賣超方向:認購+牛證=偏多投機熱度、認售+熊證=偏空,以上方熱度條呈現(是熱度、不是淨流)。
       <b>融券放空的現金流採「方向口徑」</b>:融券增加=賣壓(負流)、回補=買壓(正流),金額=Δ融券×收盤估。注意會計上放空當下賣出價金 100%+保證金 90% 皆被凍結在信用帳戶(約 190% 擔保),現金其實「進入」市場保證金體系而非離場——方向與現金位置相反,是「錢多≠看多」的典型;本圖選方向口徑,因為資金輪動回答的是「方向的錢往哪押」。
       <b>⚡</b>=同類別機構與散戶方向相反且較小方 ≥2 億 — 轉折觀察訊號。「Σ 現金池」=−Σ(現貨類別淨流),法人池與散戶池各自為其口徑的鏡像,
       量體天生大一個數量級故放專屬下軌(刻度獨立、零點對齊)。現金(超短債)ETF 視為池內重分配,不入類別列。
-      <b>資金水位圖判讀</b>(座標已翻轉成與指數同向):線=視窗起點歸零的<b>累積進場量</b>(左軸,琥珀實線=全體、褐虛線=法人),柱=<b>單日</b>進出——<b>向上=藍柱=資金進場買股</b>(含空單回補),向下=琥珀柱=賣壓退場(資金回現金池);<b>白線=台股加權指數</b>(右軸,隨所選日期區間連動)。翻轉後兩線<b>同方向</b>:資金進場(水位升)通常伴隨指數走強、賣壓退場(水位降)伴隨指數走弱,不再是鏡像。提醒:兩者高相關主要由台積電等權值股同時驅動(同一筆買賣的兩種畫法),<b>不是</b>兩路獨立訊號互相驗證,也不是反轉燈號;真正的乖離看下方 ▲▼ 脫鉤標記。
+      <b>現金線與力道線</b>(資金水位圖,點圖上方標籤可開關):<b>現金線</b>(琥珀)把三大法人與信用戶的買賣金額照實加總,回答「<b>錢放在哪</b>」。<b>力道線</b>(紫)回答「<b>押多大、往哪押</b>」——同樣 1 元,買正 2 ETF 等於押 2 元的多方部位、買反 1 ETF 等於押 1 元的空方部位,期貨只放一小筆保證金就控制一整口契約。所以力道線的算法是:個股與一般台股 ETF 照金額算、台股正 2 乘 2、台股反 1 乘 −1、債券/海外/原物料 ETF 不算,再加上三大法人指數期貨「多單增減 − 空單增減」的<b>契約價值</b>(本身已含槓桿,不再另乘;空單加碼為負)。為什麼 ETF 和期貨要一起算:正 2/反 1 基金收到錢後是去做期貨,ETF 那一筆(多半是造市商賣給散戶)和基金的期貨是同一筆錢的兩端,一起算才會互相抵銷,留下法人與信用戶自己真正的部位變化;只算一端會重複或看錯邊(例如外資的期貨空單大多是正 2 基金多單的對手,單看空單會把散戶做多的錢看成看空)。<b>ETF買方</b>(粉紅虛線,預設關閉)=法人以外的人透過台股 ETF 接走的部位(同樣乘倍數),這股買盤不在現金線與力道線裡;三者關係:力道 + ETF買方 = 個股與指數期貨的淨買賣。<b>力道是估計值</b>(標「估」):選擇權與權證無法換算部位、未計入;個股期貨以自營商造市為主、未計入;ETF 倍數以證交所官方基金分類為準,上櫃 ETF 改用代號與名稱規則推測<span id="expoNote"></span>。兩條線都是歸因工具、不是進出場訊號:它們和指數的同日相關與隔日相關即時算在圖下方。
+      <b>資金水位圖判讀</b>(座標已翻轉成與指數同向):線=視窗起點歸零的<b>累積進場量</b>(左軸,琥珀實線=現金線、褐虛線=只算法人的現金線),柱=<b>單日</b>現金進出——<b>向上=藍柱=資金進場買股</b>(含空單回補),向下=琥珀柱=賣壓退場(資金回現金池);<b>白線=台股加權指數</b>(右軸,隨所選日期區間連動)。翻轉後兩線<b>同方向</b>:資金進場(水位升)通常伴隨指數走強、賣壓退場(水位降)伴隨指數走弱,不再是鏡像。提醒:兩者高相關主要由台積電等權值股同時驅動(同一筆買賣的兩種畫法),<b>不是</b>兩路獨立訊號互相驗證,也不是反轉燈號;真正的乖離看下方 ▲▼ 脫鉤標記。
       <b>脫鉤偵測(▲▼)</b>:每晚以最近 90 個交易日「指數日漲跌 ~ 池單日流量」做迴歸當固定尺標(斜率即上方『每百億入池≈−X點』;選較早的自訂視窗也用同一把尺),殘差超過 ±2σ(σ 用穩健 MAD,極端日不會自己撐大門檻)才標記——<span style="color:#22c55e">▲=指數遠強於可見資金流</span>=異常吸收/推升,口徑外資金(主力/現股/外資期現套利)在接或在買;<span style="color:#ef4444">▼=遠弱</span>=口徑外賣壓或流動性差。它回答的不是「要不要反轉」,而是「<b>今天的價格,是不是可見的錢推出來的</b>」——價量一致的大跌(如 07-17,殘差僅 −1.5σ)不會觸發,唯有價格與資金流不一致才亮燈。
       <b>誠實原則</b>:池量的是「法人買賣超/信用增減的失衡鏡像」,不是會計意義的資金進出(每筆成交必有對手方);
       觀測範圍=單日淨流 ≥0.5 億之標的,不是全市場。主力/現股散戶不在兩口徑內。</div>
@@ -587,6 +598,48 @@ const CAT_ORDER = ['晶圓代工','IC設計','記憶體','封測','設備/材料
 const POOL_EXCLUDE = '現金(超短債)';   // 現金ETF=池內重分配,不入類別列(併入池概念)
 const NOPOOL = new Set(['現金(超短債)','期貨(指數)','期貨(個股)',
   '期貨多單(指數)','期貨空單(指數)','期貨多單(個股)','期貨空單(個股)']);  // 不入現金池加總:現金=池內重分配;期貨=保證金口徑不同,列示不入池
+
+/* ---- 力道(部位口徑)----
+   現金線=買賣金額照實加總(錢放在哪);力道線=把槓桿與多空方向算進去的部位金額(押多大、往哪押)。
+   個股 ×1;ETF × 倍數表 F.expo_w(一般台股 1、台股正2 2、台股反1 −1、債券/海外/原物料 0;由 build 端依證交所官方基金分類算好);
+   再加三大法人指數期貨「多單增減 − 空單增減」的契約價值 —— 日檔裡期貨列的 m 已經是「口數增減 × 每口契約價值」且帶方向
+   (空單加碼為負),本身就含槓桿,不可再乘。
+   為什麼 ETF 與期貨要一起算:正2/反1 基金收到錢後是去做期貨,ETF 那一筆(多半是造市商)和基金的期貨是同一筆錢的兩端,
+   一起算才會互相抵銷,留下法人自己真正的部位變化;只算一端會重複或看錯邊。
+   不計入:個股期貨(自營商造市為主,實測加入後與指數的同日相關下降)、選擇權與權證(無法換算部位)。
+   forceDay 是純函式(不碰畫面),tests 會把 BEGIN/END 之間原樣取出在 Node 下驗算。 */
+/*FORCE_CALC_BEGIN*/
+const FUT_IDX = new Set(['期貨多單(指數)','期貨空單(指數)']);
+function forceDay(day, W, nopool){   // → {s:個股, e:ETF(已乘倍數), f:指數期貨, x:ETF買方承接(=−e), tot:力道}
+  let s=0, e=0, f=0;
+  for(const k in day){ const o=day[k], c=o.c;
+    if(FUT_IDX.has(c)){ f += (o.m||0); continue; }
+    if(nopool.has(c)) continue;                      // 個股期貨、現金(超短債)
+    const v=(o.m||0)+(o.r||0);
+    if(Object.prototype.hasOwnProperty.call(W,k)) e += W[k]*v; else s += v;
+  }
+  return {s:s, e:e, f:f, x:-e, tot:s+e+f};
+}
+function cumOf(arr){ const out=[]; let a=0; for(const v of arr){ a+=v; out.push(a); } return out; }
+function pearson(xs, ys){            // 成對有值者的相關係數;不足 12 對回 null
+  const p=[]; for(let i=0;i<xs.length;i++){ if(xs[i]!=null && ys[i]!=null) p.push([xs[i],ys[i]]); }
+  const n=p.length; if(n<12) return null;
+  const mx=p.reduce((a,b)=>a+b[0],0)/n, my=p.reduce((a,b)=>a+b[1],0)/n;
+  let sxy=0,sxx=0,syy=0; for(const q of p){ sxy+=(q[0]-mx)*(q[1]-my); sxx+=(q[0]-mx)**2; syy+=(q[1]-my)**2; }
+  return (sxx&&syy) ? sxy/Math.sqrt(sxx*syy) : null;
+}
+/*FORCE_CALC_END*/
+const EXPO_W = F.expo_w || null;     // 舊資料(還沒有倍數表)→ 不畫力道線與 ETF 買方線
+let TIDE = {cash:true, force:true, inst:true, etf:false, idx:true};   // 資金水位圖各線開關(記在這台瀏覽器)
+try{ const t=JSON.parse(localStorage.getItem('twflow_tide')||'{}');
+  Object.keys(TIDE).forEach(k=>{ if(typeof t[k]==='boolean') TIDE[k]=t[k]; }); }catch(e){}
+const TIDE_COL = {cash:'#f59e0b', force:'#a78bfa', inst:'#c2703e', etf:'#f9a8d4', idx:'#e2e8f0'};
+(function(){   // 說明文字裡補上「ETF 倍數是怎麼判定的」統計:有幾檔是官方分類、幾檔靠規則猜 —— 讓不確定看得見
+  const n=document.getElementById('expoNote'), m=F.expo_meta; if(!n||!m) return;
+  n.textContent = `(目前 ${m.n} 檔 ETF:官方分類 ${m.official} 檔、類別表 ${m.table} 檔、規則 ${m.rule} 檔`
+    + (m.override?`、人工覆寫 ${m.override} 檔`:'')
+    + (m.guess&&m.guess.length?`;其中靠規則推測為台股的:${m.guess.join('、')}`:'') + ')';
+})();
 let sortState = {};
 
 function pbase(){
@@ -915,7 +968,8 @@ function renderPoolTide(){
   const D = F.daily_flows||{}; const dates = dailyDates();
   let use = winDates(); let mode = winLabel()+' 逐日';
   if(use.length < 2){ use = dates.slice(-10); mode = '近 10 日參考(視窗為單日)'; }
-  if(use.length < 2){ el.innerHTML='<div class="miss" style="padding:20px">池水位線累積中(每日盤後自動加點)</div>'; return; }
+  if(use.length < 2){ el.innerHTML='<div class="miss" style="padding:20px">池水位線累積中(每日盤後自動加點)</div>';
+    ['tideChips','tideLegend'].forEach(id=>{ const n=document.getElementById(id); if(n) n.innerHTML=''; }); return; }
   const x = use.map(d=>d.slice(5));
   // 口徑翻轉:向上=出池(資金進場買股,與指數同向)、向下=入池(賣壓退場)
   // yMain=Σ機構淨買(進場為正);yAll=Σ(機構+散戶)淨買。正=進場買、負=賣壓
@@ -928,6 +982,13 @@ function renderPoolTide(){
   yAll.reduce((a,v)=>{ const s=a+v; cumAll.push(s); return s; }, 0);
   yMain.reduce((a,v)=>{ const s=a+v; cumMain.push(s); return s; }, 0);
   const lastA = yAll[yAll.length-1], cA = cumAll[cumAll.length-1], cM = cumMain[cumMain.length-1];
+  // 力道(部位口徑)與 ETF 買方承接:定義見 forceDay 上方說明;沒有倍數表(舊資料)就不畫這兩條
+  const HASF = !!EXPO_W;
+  const fd = HASF ? use.map(d=>forceDay(D[d]||{}, EXPO_W, NOPOOL)) : [];
+  const yForce = fd.map(o=>o.tot);
+  const cumForce = cumOf(yForce), cumEtf = cumOf(fd.map(o=>o.x));
+  const cumS = cumOf(fd.map(o=>o.s)), cumE = cumOf(fd.map(o=>o.e)), cumF = cumOf(fd.map(o=>o.f));
+  const cF = HASF ? cumForce[cumForce.length-1] : null, cX = HASF ? cumEtf[cumEtf.length-1] : null;
   // 加權指數(隨視窗連動;缺值連線)
   const TX = F.taiex||{};
   const tx = use.map(d=>TX[d]!=null?TX[d]:null);
@@ -941,23 +1002,33 @@ function renderPoolTide(){
   const f = Math.min(0.8, Math.max(0.2, frac(yAll)));
   const rng = s=>{ const mn=Math.min(0,...s), mx=Math.max(0,...s);
     const S = Math.max(mx/(1-f)||0, -mn/f||0) * 1.12 || 1; return [-f*S, (1-f)*S]; };
-  const rCum = rng(cumAll.concat(cumMain)), rDay = rng(yAll);
+  // 左軸範圍只看「目前開著」的線(關掉的線不該撐大刻度);全關時退回現金線
+  const visCum = [].concat(TIDE.cash?cumAll:[], TIDE.inst?cumMain:[], (HASF&&TIDE.force)?cumForce:[], (HASF&&TIDE.etf)?cumEtf:[]);
+  const rCum = rng(visCum.length?visCum:cumAll), rDay = rng(yAll);
   const txPad = txV.length?(Math.max(...txV)-Math.min(...txV))*0.12+1:1;
   const rTx = txV.length?[Math.min(...txV)-txPad, Math.max(...txV)+txPad]:[0,1];
   const traces = [
     {type:'bar', name:'單日', x, y:yAll, yaxis:'y3',
+     customdata: HASF ? yForce : yAll.map(()=>null),
      marker:{color:yAll.map(v=>v>=0?'rgba(56,189,248,.5)':'rgba(245,158,11,.42)')},
-     hovertemplate:'%{x} 單日 %{y:.1f} 億(正=進場買/負=賣壓退)<extra></extra>'},
-    {type:'scatter', mode:'lines+markers', name:'全體資金水位(累積)', x, y:cumAll,
-     line:{color:'#f59e0b', width:2, shape:'spline'}, marker:{size:4},
-     fill:'tozeroy', fillcolor:'rgba(245,158,11,.10)',
-     hovertemplate:'%{x} 累積進場(全體):%{y:.1f} 億<extra></extra>'},
-    {type:'scatter', mode:'lines', name:'法人資金水位(累積)', x, y:cumMain,
-     line:{color:'#c2703e', width:2, dash:'dot'},
-     hovertemplate:'%{x} 累積進場(法人):%{y:.1f} 億<extra></extra>'}
+     hovertemplate:'%{x} 單日現金 %{y:.1f} 億(正=進場買/負=賣壓退)'+(HASF?'<br>單日力道 %{customdata:.1f} 億':'')+'<extra></extra>'}
   ];
-  if(txHas) traces.push({type:'scatter', mode:'lines', name:'加權指數', x, y:tx, yaxis:'y2',
-     connectgaps:true, line:{color:'#e2e8f0', width:2},
+  if(TIDE.cash) traces.push({type:'scatter', mode:'lines+markers', name:'現金線(累積)', x, y:cumAll,
+     line:{color:TIDE_COL.cash, width:2, shape:'spline'}, marker:{size:4},
+     fill:'tozeroy', fillcolor:'rgba(245,158,11,.10)',
+     hovertemplate:'%{x} 現金(法人+信用戶,累積):%{y:.1f} 億<extra></extra>'});
+  if(TIDE.inst) traces.push({type:'scatter', mode:'lines', name:'法人現金線(累積)', x, y:cumMain,
+     line:{color:TIDE_COL.inst, width:2, dash:'dot'},
+     hovertemplate:'%{x} 現金(只算法人,累積):%{y:.1f} 億<extra></extra>'});
+  if(HASF && TIDE.force) traces.push({type:'scatter', mode:'lines+markers', name:'力道線(累積)', x, y:cumForce,
+     customdata: cumS.map((v,i)=>[v, cumE[i], cumF[i]]),
+     line:{color:TIDE_COL.force, width:2.4, shape:'spline'}, marker:{size:3.5},
+     hovertemplate:'%{x} 力道(部位,累積):%{y:.1f} 億<br>個股 %{customdata[0]:.0f}|ETF(乘倍數) %{customdata[1]:.0f}|指數期貨 %{customdata[2]:.0f}<extra></extra>'});
+  if(HASF && TIDE.etf) traces.push({type:'scatter', mode:'lines', name:'ETF買方(累積)', x, y:cumEtf,
+     line:{color:TIDE_COL.etf, width:2, dash:'dash'},
+     hovertemplate:'%{x} ETF 買方承接(部位,累積):%{y:.1f} 億<extra></extra>'});
+  if(txHas && TIDE.idx) traces.push({type:'scatter', mode:'lines', name:'加權指數', x, y:tx, yaxis:'y2',
+     connectgaps:true, line:{color:TIDE_COL.idx, width:2},
      hovertemplate:'%{x} 加權指數:%{y:,.0f}<extra></extra>'});
   // 脫鉤標記(±2σ):▲=指數遠強於可見資金流(異常吸收/推升)▼=遠弱(口徑外賣壓)
   const dec = decoupleCalc(); window.__DEC = dec;
@@ -974,9 +1045,9 @@ function renderPoolTide(){
           +(g.z>0?'異常吸收/推升(口徑外買盤在接)':'口徑外賣壓/流動性弱');})});
   }
   const lay = {...pbase(), margin:{l:MB?60:96, r:MB?52:88, t:28, b:26}, showlegend:false, bargap:0.55,
-     annotations:[{text:MB
-        ?'<b>資金水位</b>↑進↓賣 全'+sgn(cA)+'·<span style="color:#c2703e">法'+sgn(cM)+'</span>'+(txHas?'|<span style="color:#e2e8f0">指數'+(txPct!=null?(txPct>=0?'+':'')+txPct.toFixed(1)+'%':'')+'</span>':'')
-        :'<b>資金水位</b>(↑進場買/↓賣壓退,與指數同向;視窗起點歸零累積,'+mode+')· 全體 '+sgn(cA)+' 億 · <span style="color:#c2703e">法人 '+sgn(cM)+' 億</span>'+(txHas?' · <span style="color:#e2e8f0">加權指數 '+(tx1!=null?nf0.format(Math.round(tx1)):'—')+(txPct!=null?'('+(txPct>=0?'+':'')+txPct.toFixed(1)+'%)':'')+'</span>':'')+'|<span style="color:#38bdf8">↑藍柱=進場買</span>/<span style="color:#f59e0b">↓琥珀柱=賣壓退</span>'+(dec?' · <span style="color:#fbbf24">脫鉤'+(fdays.length?'▲▼'+fdays.length+'日':'—')+'(百億≈'+Math.round(-dec.b*100)+'點)</span>':''),
+     annotations:[{text:MB      // 各線的累積讀數改放在圖上方的開關標籤(兼圖例),這裡只留讀圖方向
+        ?'<b>資金水位</b> ↑進場 ↓賣壓|'+mode
+        :'<b>資金水位</b>(↑進場買/↓賣壓退,與指數同向;視窗起點歸零累積,'+mode+')|<span style="color:#38bdf8">↑藍柱=單日進場買</span>/<span style="color:#f59e0b">↓琥珀柱=單日賣壓退</span>(柱=現金)'+(dec?' · <span style="color:#fbbf24">脫鉤'+(fdays.length?'▲▼'+fdays.length+'日':'—')+'(百億≈'+Math.round(-dec.b*100)+'點)</span>':''),
        xref:'paper', yref:'paper', x:0.01, y:1.16, showarrow:false,
        font:{size:MB?9.5:11.5, color:'#f59e0b'}, xanchor:'left'}],
      xaxis:{type:'category', gridcolor:css('--grid'), tickfont:{size:9.5}},
@@ -988,6 +1059,51 @@ function renderPoolTide(){
        tickfont:{size:8.5, color:'#cbd5e1'},
        title:{text:MB?'指數':'加權指數', font:{size:9, color:'#cbd5e1'}}}};
   Plotly.react('pooltide', traces, lay, PCFG);
+  renderTideChips({cA, cM, cF, cX, txPct, txHas, HASF, MB});
+}
+/* 圖上方的開關標籤:一個標籤=一條線(顏色相同),顯示視窗累積值;點一下開/關那條線 */
+function renderTideChips(v){
+  const el = document.getElementById('tideChips'); if(!el) return;
+  const items = [
+    {k:'cash', label:'現金', val:fmtYi(v.cA), tip:'現金線:三大法人+信用戶的買賣金額照實加總。回答「錢放在哪」。'},
+    {k:'force', label:'力道', val:fmtYi(v.cF), est:1, hide:!v.HASF,
+     tip:'力道線:把槓桿與多空方向算進去的部位金額,回答「押多大、往哪押」。個股與一般台股 ETF 照金額算、台股正2 算 2 倍、台股反1 算負的、債券與海外 ETF 不算,再加三大法人指數期貨「多單減空單」的契約價值。估計值:選擇權與權證未計入。'},
+    {k:'inst', label:'法人', val:fmtYi(v.cM), tip:'只算三大法人(不含信用戶)的現金線。'},
+    {k:'etf', label:'ETF買方', val:fmtYi(v.cX), dash:1, est:1, hide:!v.HASF,
+     tip:'法人以外的買方,透過台股 ETF 接走的部位(正2 算 2 倍、反1 算負的)。這股買盤不在現金線與力道線裡。'},
+    {k:'idx', label:'指數', val:(v.txPct!=null?(v.txPct>=0?'+':'')+v.txPct.toFixed(1)+'%':'—'), hide:!v.txHas, tip:'加權指數(右軸)。'}
+  ].filter(it=>!it.hide);
+  el.innerHTML = items.map(it=>`<span class="chip tide${TIDE[it.k]?'':' off'}${it.dash?' dash':''}" data-k="${it.k}" title="${it.tip}" style="--c:${TIDE_COL[it.k]}"><i></i>${it.label} <b>${it.val}</b>${it.est?'<span class="est">估</span>':''}</span>`).join('');
+  el.querySelectorAll('.chip').forEach(b=>{ b.onclick = () => { const k=b.dataset.k; TIDE[k]=!TIDE[k];
+    try{ localStorage.setItem('twflow_tide', JSON.stringify(TIDE)); }catch(e){}
+    renderPoolTide(); }; });
+  const lg = document.getElementById('tideLegend'); if(!lg) return;
+  if(!v.HASF){ lg.textContent = '點上方標籤可開關各線。'; return; }
+  const c = tideCorr();
+  lg.innerHTML = (v.MB
+      ? '<b>現金</b>=錢放在哪;<b>力道</b>=把槓桿與多空算進去的部位(估計)。點標籤開關各線。'
+      : '<b>現金</b>=買賣金額照實加總(錢放在哪)。<b>力道</b>=把槓桿與多空方向算進去的部位金額(押多大、往哪押);估計值,選擇權未計入。<b>ETF買方</b>=法人以外的人透過台股 ETF 接走的部位。點標籤可開關各線。')
+    + (c ? ` <span style="opacity:.8">與指數的同日相關(${c.n} 日):現金 ${c.cash.toFixed(2)}、力道 ${c.force.toFixed(2)}`
+          + (c.cash1!=null&&c.force1!=null ? `;隔日 ${c.cash1.toFixed(2)}、${c.force1.toFixed(2)}(都不具預測力)` : '') + '</span>' : '');
+}
+/* 兩條線各自和「加權指數當日漲跌%」的相關(用全部可得日期,算一次就記住)——讓「哪條線比較貼近指數」看得見,不靠印象 */
+let _tideCorr;
+function tideCorr(){
+  if(_tideCorr !== undefined) return _tideCorr;
+  _tideCorr = null;
+  if(!EXPO_W) return null;
+  const D=F.daily_flows||{}, TX=F.taiex||{}, ds=dailyDates(), txD=Object.keys(TX).sort();
+  const pos={}; txD.forEach((d,i)=>pos[d]=i);
+  const ret=[], cash=[], force=[];
+  ds.forEach(d=>{ const i=pos[d];
+    ret.push(i>0 && TX[txD[i-1]] ? (TX[d]/TX[txD[i-1]]-1)*100 : null);
+    let s=0; const day=D[d]||{};
+    for(const k in day){ if(!NOPOOL.has(day[k].c)) s+=((day[k].m||0)+(day[k].r||0)); }
+    cash.push(s); force.push(forceDay(day, EXPO_W, NOPOOL).tot); });
+  const rc=pearson(cash,ret), rf=pearson(force,ret); if(rc==null || rf==null) return null;
+  const n=ret.filter(v=>v!=null).length, nx=ret.slice(1);
+  _tideCorr = {n, cash:rc, force:rf, cash1:pearson(cash.slice(0,-1),nx), force1:pearson(force.slice(0,-1),nx)};
+  return _tideCorr;
 }
 
 /* ---- 逐日播放動畫 ---- */

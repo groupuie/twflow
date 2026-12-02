@@ -248,6 +248,7 @@ CREATE TABLE IF NOT EXISTS fut_inst(date TEXT, fid TEXT, inst TEXT, long_deal RE
 CREATE TABLE IF NOT EXISTS fut_map(code TEXT PRIMARY KEY, stock_id TEXT, name TEXT, unit REAL);
 CREATE TABLE IF NOT EXISTS stockfut_daily(date TEXT, code TEXT, stock_id TEXT, volume REAL, value REAL, close_near REAL, PRIMARY KEY(date,code));
 CREATE TABLE IF NOT EXISTS market_stat(date TEXT, kind TEXT, amount REAL, PRIMARY KEY(date,kind));
+CREATE TABLE IF NOT EXISTS etf_info(stock_id TEXT PRIMARY KEY, name TEXT, ftype TEXT, foreign_flag TEXT, index_name TEXT, upd TEXT);
 -- ===== 籌碼駕駛艙長史表(chip_history_start 起,與 watch_* 分離,避免拖累既有頁面) =====
 CREATE TABLE IF NOT EXISTS chip_price(date TEXT, stock_id TEXT, open REAL, high REAL, low REAL, close REAL, spread REAL, volume REAL, amount REAL, PRIMARY KEY(date,stock_id));
 CREATE TABLE IF NOT EXISTS chip_inst(date TEXT, stock_id TEXT, foreign_net REAL, fdealer_net REAL, trust_net REAL, dealer_self REAL, dealer_hedge REAL, PRIMARY KEY(date,stock_id));
@@ -297,6 +298,34 @@ def fetch_stock_info(conn):
             seen[sid] = (sid, r.get("stock_name"), r.get("industry_category"), r.get("type"))
     n = upsert(conn, "stock_info", list(seen.values()), ["stock_id", "name", "industry", "market"])
     log(f"stock_info: {n} 檔")
+
+def fetch_etf_info(conn):
+    """上市 ETF 的官方分類(證交所開放資料「基金基本資料彙總表」):基金類型、是否含國外成分股、標的指數。
+    儀表板的「力道線」靠它判斷 1 元 ETF 買賣超代表幾元的台股部位
+    (一般台股 ETF=1、台股正2=2、台股反1=−1、債券/海外/原物料=0)。
+    新掛牌才會變,所以一天只抓一次;抓不到就沿用舊表(儀表板另有名稱規則備援)。回傳本次寫入檔數。"""
+    import html as _html
+    today = dt.datetime.now(TPE).date().isoformat()
+    row = conn.execute("SELECT value FROM meta WHERE key='etf_info_date'").fetchone()
+    if row and row[0] == today and conn.execute("SELECT 1 FROM etf_info LIMIT 1").fetchone():
+        return 0
+    j = http_json("https://openapi.twse.com.tw/v1/opendata/t187ap47_L", tries=2, timeout=60, gap=1.0)
+    rows = []
+    for x in j or []:
+        sid = str(x.get("基金代號") or "").strip().upper()
+        if not sid:
+            continue
+        rows.append((sid, _html.unescape(str(x.get("基金簡稱") or "").strip()),
+                     str(x.get("基金類型") or "").strip(),
+                     str(x.get("是否包含國外成分股") or "").strip(),
+                     _html.unescape(str(x.get("標的指數/追蹤指數名稱") or "").strip()), today))
+    if len(rows) < 50:                      # 正常約 280 檔;筆數太少=來源異常,不覆蓋舊表
+        raise RuntimeError(f"基金基本資料筆數異常({len(rows)} 筆)")
+    upsert(conn, "etf_info", rows, ["stock_id", "name", "ftype", "foreign_flag", "index_name", "upd"])
+    conn.execute("INSERT OR REPLACE INTO meta VALUES('etf_info_date', ?)", (today,))
+    conn.commit()
+    log(f"ETF 官方分類更新:{len(rows)} 檔")
+    return len(rows)
 
 def fetch_indexes(conn, start):
     for idx in ("TAIEX", "TPEx"):
@@ -1590,6 +1619,10 @@ def do_update():
             fetch_stock_info(conn)
         except Exception as e:
             log(f"股票清單更新失敗(沿用舊表): {repr(e)[:80]}")
+    try:
+        fetch_etf_info(conn)                # ETF 官方分類(力道線的倍數依據),一天一次
+    except Exception as e:
+        log(f"ETF 官方分類更新失敗(沿用舊表/名稱規則): {repr(e)[:80]}")
     # 個股六資料集。舊版用「今天是不是交易日」(today in days)把關:排程一旦拖過午夜才跑
     # (GitHub 定時器自 2026-08-27 起每天晚 8~12 小時),today 變成隔天 → 判定非交易日 → 整段跳過,
     # 自選股與駕駛艙就停在更舊的日期(2026-11-30 的資料即如此)。現在一律以「資料新不新」決定:
